@@ -1,0 +1,16 @@
+{
+  "targetUrl": "http://127.0.0.1:3080",
+  "autoStartServer": true,
+  "serverCommand": "npx -y @deepseek-ai/dsh web",
+  "serverCwd": "",
+  "serverTimeout": 600,
+  "windowTitle": "DS Harness",
+  "width": 1400,
+  "height": 900,
+  "minWidth": 960,
+  "minHeight": 600,
+  "zoomLevel": 0,
+  "userAgent": "auto",
+  "closeToTray": false,
+  "allowDevtools": true
+}

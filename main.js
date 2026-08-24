@@ -1,0 +1,375 @@
+/**
+ * DS Harness Desktop — 桌面壳主进程
+ *
+ * 原理：Electron 内嵌 Chromium 渲染 DSH Web UI（默认 http://127.0.0.1:3080）。
+ * 若目标是本机地址且服务未启动，可选自动执行 `npx @deepseek-ai/dsh web`
+ * 拉起服务，等待就绪后再进入主界面；远程部署时直接填服务器地址即可。
+ */
+const { app, BrowserWindow, Tray, Menu, shell, dialog, nativeImage, clipboard, ipcMain } = require('electron');
+const path = require('path');
+const fs = require('fs');
+const { spawn } = require('child_process');
+
+// ---------------- 配置 ----------------
+const DEFAULT_CONFIG = {
+  targetUrl: 'http://127.0.0.1:3080',            // DSH Web UI 地址（本地默认 3080；远程部署填服务器地址）
+  autoStartServer: true,                          // 目标为本机地址且未就绪时，自动执行 serverCommand
+  serverCommand: 'npx -y @deepseek-ai/dsh web',   // 拉起 DSH 服务的命令
+  serverCwd: '',                                  // 服务工作目录（默认用户主目录）
+  serverTimeout: 600,                             // 等待服务就绪的上限（秒）；首次 npx 拉包可能较久
+  windowTitle: 'DS Harness',
+  width: 1400,
+  height: 900,
+  minWidth: 960,
+  minHeight: 600,
+  zoomLevel: 0,                                   // 启动页面缩放（0 为 100%，1 为 120%，-1 为 83%）
+  userAgent: 'auto',                              // 'auto'=隐藏 Electron 标识；''=完全默认；或填自定义 UA
+  closeToTray: false,                             // 关闭窗口时最小化到托盘（而非退出）
+  allowDevtools: true                             // 允许 F12 打开 DevTools（对外分发建议设为 false）
+};
+
+function resolveConfigPath() {
+  const candidates = [
+    // 便携版：exe 同目录
+    app.isPackaged ? path.join(path.dirname(process.execPath), 'config.json') : '',
+    // 安装版：resources 目录（extraResources）
+    process.resourcesPath ? path.join(process.resourcesPath, 'config.json') : '',
+    // 开发模式：项目根目录
+    path.join(__dirname, 'config.json')
+  ].filter(Boolean);
+  for (const p of candidates) if (fs.existsSync(p)) return p;
+  return candidates[candidates.length - 1];
+}
+
+const CONFIG_PATH = resolveConfigPath();
+let config = { ...DEFAULT_CONFIG };
+try {
+  config = { ...DEFAULT_CONFIG, ...JSON.parse(fs.readFileSync(CONFIG_PATH, 'utf-8')) };
+} catch (e) {
+  console.warn('读取 config.json 失败，使用默认配置：', e.message);
+}
+
+// ---------------- 日志 ----------------
+const LOG_DIR = path.join(app.getPath('userData'), 'logs');
+fs.mkdirSync(LOG_DIR, { recursive: true });
+const LOG_FILE = path.join(LOG_DIR, `dsh-desktop-${new Date().toISOString().slice(0, 10)}.log`);
+function log(...args) {
+  const line = `[${new Date().toLocaleString()}] ${args.join(' ')}`;
+  fs.appendFile(LOG_FILE, line + '\n', () => {});
+  console.log(line);
+}
+
+// ---------------- 窗口状态记忆 ----------------
+const STATE_FILE = path.join(app.getPath('userData'), 'window-state.json');
+function loadWindowState() {
+  try { return JSON.parse(fs.readFileSync(STATE_FILE, 'utf-8')); } catch { return {}; }
+}
+function saveWindowState(win) {
+  try {
+    fs.writeFileSync(STATE_FILE, JSON.stringify(win.getNormalBounds()));
+  } catch { /* ignore */ }
+}
+
+// ---------------- 工具 ----------------
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+function isLocalUrl(u) {
+  return /^https?:\/\/(127\.0\.0\.1|localhost|\[::1\])(:|\/|$)/i.test(u);
+}
+
+async function checkServer(urlStr, timeoutMs = 3000) {
+  try {
+    const ac = new AbortController();
+    const t = setTimeout(() => ac.abort(), timeoutMs);
+    const res = await fetch(urlStr, { signal: ac.signal, redirect: 'follow' });
+    clearTimeout(t);
+    return res.status < 500;
+  } catch {
+    return false;
+  }
+}
+
+function getIconPath() {
+  const p = path.join(__dirname, 'assets', 'icon.png');
+  return fs.existsSync(p) ? p : undefined;
+}
+
+// ---------------- DSH 服务管理 ----------------
+let serverProc = null;
+
+function startServer() {
+  if (serverProc) return;
+  const isWin = process.platform === 'win32';
+  const cmd = isWin ? 'cmd' : 'sh';
+  const args = isWin ? ['/c', config.serverCommand] : ['-lc', config.serverCommand];
+  try {
+    // Unix 下 detached 形成独立进程组，便于退出时整组清理
+    serverProc = spawn(cmd, args, {
+      cwd: config.serverCwd || app.getPath('home'),
+      stdio: ['ignore', 'pipe', 'pipe'],
+      windowsHide: true,
+      detached: !isWin,
+      env: { ...process.env }
+    });
+    serverProc.stdout.on('data', (d) => log('[dsh]', String(d).trim()));
+    serverProc.stderr.on('data', (d) => log('[dsh:err]', String(d).trim()));
+    serverProc.on('error', (e) => { log('[dsh] 启动失败:', e.message); serverProc = null; });
+    serverProc.on('exit', (code) => { log('[dsh] 进程退出:', code); serverProc = null; });
+    log('已执行启动命令:', config.serverCommand);
+  } catch (e) {
+    log('启动命令 spawn 异常:', e.message);
+  }
+}
+
+function killServer() {
+  if (!serverProc) return;
+  try {
+    if (process.platform === 'win32') {
+      spawn('taskkill', ['/pid', String(serverProc.pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' });
+    } else {
+      process.kill(-serverProc.pid, 'SIGTERM'); // 杀整个进程组
+    }
+  } catch (e) {
+    log('停止服务进程时出错:', e.message);
+  }
+  serverProc = null;
+}
+
+// ---------------- 主窗口 ----------------
+let mainWindow = null;
+let tray = null;
+
+function createWindow() {
+  const saved = loadWindowState();
+  mainWindow = new BrowserWindow({
+    width: saved.width || config.width,
+    height: saved.height || config.height,
+    x: Number.isFinite(saved.x) ? saved.x : undefined,
+    y: Number.isFinite(saved.y) ? saved.y : undefined,
+    minWidth: config.minWidth,
+    minHeight: config.minHeight,
+    title: config.windowTitle,
+    backgroundColor: '#0b1220', // 深色底，避免启动白屏闪烁
+    icon: getIconPath(),
+    show: false,
+    autoHideMenuBar: process.platform !== 'darwin',
+    webPreferences: {
+      preload: path.join(__dirname, 'preload.js'),
+      contextIsolation: true,
+      nodeIntegration: false,
+      spellcheck: false,
+      zoomFactor: Math.pow(1.2, config.zoomLevel || 0)
+    }
+  });
+
+  // UA 处理：默认隐藏 Electron 标识，避免部分 Web 应用做 UA 检测
+  if (config.userAgent === 'auto') {
+    const ua = mainWindow.webContents
+      .getUserAgent()
+      .replace(/\s?Electron\/[\d.]+/i, '')
+      .replace(/\s?dsh-desktop\/[\d.]+/i, '');
+    mainWindow.webContents.setUserAgent(ua);
+  } else if (config.userAgent) {
+    mainWindow.webContents.setUserAgent(config.userAgent);
+  }
+
+  // 新窗口/外部链接 → 系统默认浏览器打开
+  mainWindow.webContents.setWindowOpenHandler(({ url: u }) => {
+    if (/^https?:/i.test(u)) shell.openExternal(u);
+    return { action: 'deny' };
+  });
+
+  mainWindow.once('ready-to-show', () => mainWindow.show());
+
+  mainWindow.on('resize', () => saveWindowState(mainWindow));
+  mainWindow.on('move', () => saveWindowState(mainWindow));
+  mainWindow.on('close', (e) => {
+    if (config.closeToTray && !app.isQuitting) {
+      e.preventDefault();
+      mainWindow.hide();
+    } else {
+      saveWindowState(mainWindow);
+    }
+  });
+
+  // 渲染进程崩溃 → 1 秒后自动恢复
+  mainWindow.webContents.on('render-process-gone', (_e, details) => {
+    log('渲染进程异常:', details.reason, '，1 秒后自动重载');
+    setTimeout(() => {
+      if (mainWindow && !mainWindow.isDestroyed()) mainWindow.reload();
+    }, 1000);
+  });
+
+  buildMenu();
+  createTray();
+  loadWithConnectFlow();
+}
+
+// 连接流程：等待页 → 服务就绪 → 进入 DSH
+async function loadWithConnectFlow() {
+  await mainWindow.loadFile(path.join(__dirname, 'loading.html'));
+  sendStatus('checking', '正在连接 DS Harness…');
+
+  let ok = await checkServer(config.targetUrl);
+
+  if (!ok && config.autoStartServer && isLocalUrl(config.targetUrl)) {
+    sendStatus('starting', '正在启动 DS Harness 服务…\n首次运行需要下载依赖，可能需要几分钟，请耐心等待');
+    startServer();
+    const deadline = Date.now() + (Number(config.serverTimeout) || 600) * 1000;
+    while (Date.now() < deadline && !app.isQuitting) {
+      await sleep(2000);
+      ok = await checkServer(config.targetUrl);
+      if (ok) break;
+    }
+  }
+
+  if (ok) {
+    sendStatus('ready', '连接成功，正在进入…');
+    mainWindow.loadURL(config.targetUrl).catch((err) => {
+      log('loadURL 失败:', err.message);
+      sendStatus('error', '页面加载失败：' + err.message);
+    });
+  } else {
+    sendStatus(
+      'error',
+      `无法连接 ${config.targetUrl}\n\n` +
+        `常见原因：\n` +
+        `1) DSH 服务未启动或仍在下载依赖\n` +
+        `2) 服务实际端口与配置不一致（DSH 默认 3080，以终端输出为准）\n` +
+        `3) 远程部署地址不可达\n\n` +
+        `可修改配置文件后点击「重试连接」。`
+    );
+  }
+}
+
+function sendStatus(kind, text) {
+  if (mainWindow && !mainWindow.isDestroyed() && !mainWindow.webContents.isDestroyed()) {
+    mainWindow.webContents.send('conn-status', { kind, text });
+  }
+  log('[status]', kind, text.replace(/\n/g, ' | '));
+}
+
+// ---------------- 菜单 / 托盘 ----------------
+function buildMenu() {
+  const isMac = process.platform === 'darwin';
+  const template = [
+    ...(isMac
+      ? [{
+          label: app.name,
+          submenu: [
+            { role: 'about' },
+            { type: 'separator' },
+            { role: 'hide' },
+            { role: 'hideOthers' },
+            { type: 'separator' },
+            { role: 'quit' }
+          ]
+        }]
+      : []),
+    {
+      label: '文件',
+      submenu: [
+        { label: '重新加载', accelerator: 'CmdOrCtrl+R', click: () => { if (mainWindow) mainWindow.reload(); } },
+        { type: 'separator' },
+        isMac ? { role: 'close' } : { role: 'quit' }
+      ]
+    },
+    {
+      label: '视图',
+      submenu: [
+        { role: 'resetZoom' },
+        { role: 'zoomIn' },
+        { role: 'zoomOut' },
+        { type: 'separator' },
+        { role: 'togglefullscreen' },
+        ...(config.allowDevtools ? [{ role: 'toggleDevTools' }] : [])
+      ]
+    },
+    {
+      label: '帮助',
+      submenu: [
+        { label: '打开配置文件所在目录', click: () => shell.showItemInFolder(CONFIG_PATH) },
+        { label: '打开日志目录', click: () => shell.openPath(LOG_DIR) },
+        { label: '复制当前配置路径', click: () => clipboard.writeText(CONFIG_PATH) },
+        { type: 'separator' },
+        {
+          label: '关于',
+          click: () =>
+            dialog.showMessageBox(mainWindow, {
+              type: 'info',
+              title: '关于',
+              message: 'DS Harness 桌面版',
+              detail:
+                '桌面壳：内嵌浏览器内核渲染 DSH Web UI\n' +
+                '目标地址：' + config.targetUrl + '\n' +
+                '配置文件：' + CONFIG_PATH
+            })
+        }
+      ]
+    }
+  ];
+  Menu.setApplicationMenu(Menu.buildFromTemplate(template));
+}
+
+function createTray() {
+  try {
+    const iconPath = getIconPath();
+    const img = iconPath
+      ? nativeImage.createFromPath(iconPath).resize({ width: 16, height: 16 })
+      : nativeImage.createEmpty();
+    tray = new Tray(img);
+    tray.setToolTip('DS Harness');
+    tray.setContextMenu(
+      Menu.buildFromTemplate([
+        { label: '显示主窗口', click: () => { if (mainWindow) { mainWindow.show(); mainWindow.focus(); } } },
+        { type: 'separator' },
+        { label: '退出', role: 'quit' }
+      ])
+    );
+    tray.on('click', () => {
+      if (mainWindow) {
+        if (mainWindow.isVisible()) mainWindow.focus();
+        else mainWindow.show();
+      }
+    });
+  } catch (e) {
+    log('托盘创建失败:', e.message);
+  }
+}
+
+// ---------------- IPC ----------------
+ipcMain.handle('retry-connect', () => { loadWithConnectFlow(); });
+ipcMain.handle('open-config-folder', () => { shell.showItemInFolder(CONFIG_PATH); });
+ipcMain.handle('get-target-url', () => config.targetUrl);
+
+// ---------------- 生命周期 ----------------
+const gotLock = app.requestSingleInstanceLock();
+if (!gotLock) {
+  app.quit();
+} else {
+  app.on('second-instance', () => {
+    if (mainWindow) {
+      mainWindow.show();
+      mainWindow.focus();
+    }
+  });
+
+  app.whenReady().then(() => {
+    createWindow();
+    app.on('activate', () => {
+      if (BrowserWindow.getAllWindows().length === 0) createWindow();
+      else if (mainWindow) mainWindow.show();
+    });
+  });
+
+  app.on('before-quit', () => { app.isQuitting = true; });
+
+  app.on('window-all-closed', () => {
+    if (process.platform !== 'darwin') app.quit();
+  });
+
+  app.on('quit', () => {
+    // 退出桌面壳时停止由它拉起的 DSH 服务（整进程组）
+    killServer();
+  });
+}
