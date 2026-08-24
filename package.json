@@ -1,7 +1,7 @@
 {
   "name": "dsh-desktop",
   "productName": "DS Harness",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "DS Harness 桌面版 — 将 DSH Web UI 封装为原生桌面应用（内嵌浏览器内核渲染，桌面级体验）",
   "author": {
     "name": "WXH",
