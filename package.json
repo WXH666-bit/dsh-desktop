@@ -3,7 +3,10 @@
   "productName": "DS Harness",
   "version": "1.0.0",
   "description": "DS Harness 桌面版 — 将 DSH Web UI 封装为原生桌面应用（内嵌浏览器内核渲染，桌面级体验）",
-  "author": "WXH",
+  "author": {
+    "name": "WXH",
+    "email": "1824622898@qq.com"
+  },
   "license": "MIT",
   "main": "main.js",
   "scripts": {

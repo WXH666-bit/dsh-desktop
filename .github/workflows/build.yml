@@ -36,15 +36,15 @@ jobs:
 
       - name: Build (Windows)
         if: runner.os == 'Windows'
-        run: npx electron-builder --win nsis portable
+        run: npx electron-builder --win nsis portable --publish never
 
       - name: Build (macOS)
         if: runner.os == 'macOS'
-        run: npx electron-builder --mac dmg
+        run: npx electron-builder --mac dmg --publish never
 
       - name: Build (Linux)
         if: runner.os == 'Linux'
-        run: npx electron-builder --linux AppImage deb
+        run: npx electron-builder --linux AppImage deb --publish never
 
       # 手动触发或无标签推送时，仅上传为 workflow artifacts
       - name: Upload artifacts
