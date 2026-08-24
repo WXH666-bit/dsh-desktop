@@ -54,6 +54,88 @@ try {
 autoUpdater.autoDownload = false; // 由用户在设置页确认后再下载
 autoUpdater.autoInstallOnAppQuit = true;
 
+// ---------------- 代理检测与应用 ----------------
+const PROXY_CANDIDATES = [
+  'http://127.0.0.1:7890',   // Clash 系
+  'http://127.0.0.1:7897',   // Clash Verge rev 默认
+  'http://127.0.0.1:10809',  // v2rayN http
+  'http://127.0.0.1:1080',   // 通用 socks 常见端口
+  'http://127.0.0.1:8888',   // Fiddler 等
+  'http://127.0.0.1:8118'    // Privoxy
+];
+
+async function testProxy(proxyUrl, timeoutMs = 2500) {
+  const { session, net } = require('electron');
+  // 应用尚未就绪时无法测试
+  if (!app.isReady()) return false;
+  let ses = null;
+  try {
+    // 用独立分区会话走该代理发一个真实请求到 GitHub API
+    ses = session.fromPartition('proxy-test-' + Math.random().toString(36).slice(2));
+    await ses.setProxy({ proxyRules: proxyUrl });
+    return await new Promise((resolve) => {
+      const t = setTimeout(() => { try { req.abort(); } catch {} resolve(false); }, timeoutMs);
+      let settled = false;
+      const done = (v) => { if (!settled) { settled = true; clearTimeout(t); resolve(v); } };
+      const req = net.request({ url: 'https://api.github.com', session: ses });
+      req.setHeader('User-Agent', 'dsh-desktop');
+      req.on('response', (res) => done(res.statusCode < 500));
+      req.on('error', () => done(false));
+      req.end();
+    });
+  } catch {
+    return false;
+  } finally {
+    try { if (ses) ses.clearStorageData(); } catch { /* ignore */ }
+  }
+}
+
+// 依次：用户手填 → 环境变量 → 系统代理(注册表) → 常见本地端口探测
+async function detectProxy() {
+  // 1) 环境变量
+  const envProxy = process.env.HTTPS_PROXY || process.env.https_proxy || process.env.HTTP_PROXY || process.env.http_proxy;
+  if (envProxy && (await testProxy(envProxy))) return { proxy: envProxy, source: '环境变量' };
+  // 2) Windows 注册表里的系统代理
+  if (process.platform === 'win32') {
+    const sysProxy = await new Promise((resolve) => {
+      const p = spawn('reg', ['query', 'HKCU\\Internet Settings', '/v', 'ProxyServer'], { windowsHide: true });
+      let out = '';
+      p.stdout.on('data', (d) => { out += String(d); });
+      p.on('error', () => resolve(''));
+      p.on('close', () => {
+        const m = out.match(/ProxyServer\s+REG_SZ\s+(\S+)/);
+        resolve(m ? m[1] : '');
+      });
+    });
+    if (sysProxy) {
+      // 注册表值可能是 host:port 形式，补全协议
+      const normalized = /^https?:\/\//.test(sysProxy) ? sysProxy : 'http://' + sysProxy;
+      if (await testProxy(normalized)) return { proxy: normalized, source: '系统代理' };
+    }
+  }
+  // 3) 常见本地代理端口逐个试
+  for (const candidate of PROXY_CANDIDATES) {
+    if (await testProxy(candidate)) return { proxy: candidate, source: '本地端口探测' };
+  }
+  return { proxy: '', source: '' };
+}
+
+let activeProxy = ''; // 当前生效的代理
+function applyProxy(proxyUrl) {
+  activeProxy = proxyUrl || '';
+  try {
+    if (proxyUrl) {
+      // electron-updater 的网络会话走该代理；主窗口会话不受影响（DSH 页面直连本地服务）
+      autoUpdater.netSession.setProxy({ proxyRules: proxyUrl });
+    } else {
+      autoUpdater.netSession.setProxy({}); // 清除，回退系统默认
+    }
+    log('更新代理已应用:', proxyUrl || '(无)');
+  } catch (e) {
+    log('应用代理失败:', e.message);
+  }
+}
+
 let updateWin = null; // 接收更新进度事件的窗口
 function sendUpdateEvent(channel, payload) {
   const targets = [updateWin, mainWindow];
@@ -86,7 +168,8 @@ const SETTINGS_FILE = path.join(app.getPath('userData'), 'settings.json');
 const DEFAULT_SETTINGS = {
   loginItem: false,        // 开机自启动
   closeAction: 'exit',     // 'exit'=退出进程 | 'tray'=最小化到托盘
-  serverMode: 'npx'        // 'npx'=npx -y @deepseek-ai/dsh web | 'global'=dsh web（需全局安装）
+  serverMode: 'npx',       // 'npx'=npx -y @deepseek-ai/dsh web | 'global'=dsh web（需全局安装）
+  proxy: ''                // 更新用的代理地址（如 http://127.0.0.1:7890）；空=自动检测
 };
 let userSettings = { ...DEFAULT_SETTINGS };
 try {
@@ -568,6 +651,16 @@ ipcMain.handle('dsh:update:start', (e) => {
 ipcMain.handle('app-update:set-window', (e) => { updateWin = BrowserWindow.fromWebContents(e.sender); });
 ipcMain.handle('app-update:check', async () => {
   try {
+    // 每次检查前确保代理就绪：用户手填优先，否则自动检测
+    const manual = (userSettings.proxy || '').trim();
+    if (!activeProxy) {
+      if (manual) {
+        applyProxy(manual);
+      } else {
+        const detected = await detectProxy();
+        if (detected.proxy) applyProxy(detected.proxy);
+      }
+    }
     await autoUpdater.checkForUpdates();
     return { ok: true };
   } catch (err) {
@@ -579,6 +672,22 @@ ipcMain.handle('app-update:install', () => {
   app.isQuitting = true;
   killServer();
   autoUpdater.quitAndInstall(false, true); // 不强制静默，运行安装向导
+});
+
+// 代理设置
+ipcMain.handle('proxy:detect', async (_e, force) => {
+  // force=true 忽略缓存重新探测；否则手填优先
+  const manual = (userSettings.proxy || '').trim();
+  if (manual && !force) {
+    const ok = await testProxy(manual);
+    return { proxy: manual, source: '手动指定', usable: ok };
+  }
+  const detected = await detectProxy();
+  return {
+    proxy: detected.proxy,
+    source: detected.source || '未检测到可用代理',
+    usable: !!detected.proxy
+  };
 });
 
 // ---------------- 生命周期 ----------------

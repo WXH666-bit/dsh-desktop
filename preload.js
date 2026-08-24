@@ -21,5 +21,9 @@ contextBridge.exposeInMainWorld('dshBridge', {
   downloadAppUpdate: () => ipcRenderer.invoke('app-update:download'),
   installAppUpdate: () => ipcRenderer.invoke('app-update:install'),
   getAppVersion: () => ipcRenderer.invoke('app:get-version'),
-  onUpdateStatus: (cb) => ipcRenderer.on('update-status', (_e, s) => cb(s))
+  onUpdateStatus: (cb) => ipcRenderer.on('update-status', (_e, s) => cb(s)),
+  // 代理
+  getProxySetting: () => ipcRenderer.invoke('settings:get'),
+  setProxySetting: (patch) => ipcRenderer.invoke('settings:set', patch),
+  detectProxy: (force) => ipcRenderer.invoke('proxy:detect', force)
 });

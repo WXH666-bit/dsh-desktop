@@ -191,6 +191,21 @@
     <button class="action" id="btnInstallUpdate" style="display:none; margin-top:12px">重启并安装更新</button>
   </div>
 
+  <div class="card">
+    <div class="row">
+      <div style="flex:1">
+        <div class="label">更新代理</div>
+        <div class="desc">访问 GitHub 检查/下载更新所用；留空则自动检测（系统代理 → 常见本地端口）</div>
+      </div>
+      <span class="status" id="proxyStatus"></span>
+    </div>
+    <div class="row" style="margin-top:10px">
+      <input id="proxyInput" type="text" placeholder="如 http://127.0.0.1:7890" style="flex:1;background:#1a2440;color:var(--text);border:1px solid #2a3450;border-radius:8px;padding:7px 10px;font-size:13px" />
+      <button class="action ghost" id="btnProxySave">保存</button>
+      <button class="action ghost" id="btnProxyDetect">自动检测</button>
+    </div>
+  </div>
+
   <div class="footer">
     · 服务启动方式修改后，重启应用生效<br />
     · npx 模式每次启动都会尝试使用最新版 DSH，无需手动更新

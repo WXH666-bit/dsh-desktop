@@ -191,4 +191,35 @@
   btnInstall.addEventListener('click', () => {
     window.dshBridge.installAppUpdate();
   });
+
+  // ---------------- 更新代理 ----------------
+  const proxyInput = $('proxyInput');
+  const proxyStatus = $('proxyStatus');
+
+  (async () => {
+    const { settings } = await window.dshBridge.getProxySetting();
+    proxyInput.value = settings.proxy || '';
+    if (!settings.proxy) proxyStatus.textContent = '自动检测模式';
+  })();
+
+  $('btnProxySave').addEventListener('click', async () => {
+    const v = proxyInput.value.trim();
+    await window.dshBridge.setProxySetting({ proxy: v });
+    // 立即生效并验证连通性
+    window.dshBridge.checkAppUpdate().catch(() => {}); // 触发 check 内的代理重载逻辑
+    proxyStatus.textContent = v ? '已保存，下次检查更新时生效' : '已保存（自动检测）';
+    proxyStatus.className = 'status ok';
+    setTimeout(() => { proxyStatus.className = 'status'; }, 4000);
+  });
+
+  $('btnProxyDetect').addEventListener('click', async () => {
+    proxyStatus.textContent = '检测中…';
+    proxyStatus.className = 'status';
+    const r = await window.dshBridge.detectProxy(true); // force 忽略手填，探测可用代理
+    proxyStatus.textContent = `${r.source}${r.usable ? '：' + r.proxy : ''}`;
+    proxyStatus.className = 'status ' + (r.usable ? 'ok' : 'bad');
+    if (r.usable && !proxyInput.value.trim()) {
+      proxyInput.value = r.proxy; // 提示用户可保存
+    }
+  });
 })();
