@@ -70,8 +70,8 @@ async function testProxy(proxyUrl, timeoutMs = 2500) {
   if (!app.isReady()) return false;
   let ses = null;
   try {
-    // 用独立分区会话走该代理发一个真实请求到 GitHub API
-    ses = session.fromPartition('proxy-test-' + Math.random().toString(36).slice(2));
+    // 固定分区复用同一会话，避免随机分区在内存中累积
+    ses = session.fromPartition('proxy-test');
     await ses.setProxy({ proxyRules: proxyUrl });
     return await new Promise((resolve) => {
       const t = setTimeout(() => { try { req.abort(); } catch {} resolve(false); }, timeoutMs);
@@ -137,6 +137,24 @@ function applyProxy(proxyUrl) {
 }
 
 let updateWin = null; // 接收更新进度事件的窗口
+
+let updating = false; // 防止检查/下载重入
+async function ensureProxy() {
+  // 手填优先；与当前生效的不同则重新应用；无手填且未应用过则自动检测
+  const manual = (userSettings.proxy || '').trim();
+  if (manual) {
+    if (manual !== activeProxy) applyProxy(manual);
+    return;
+  }
+  if (!activeProxy) {
+    const detected = await detectProxy();
+    if (detected.proxy) applyProxy(detected.proxy);
+  }
+}
+async function checkForUpdatesWithProxy() {
+  await ensureProxy();
+  return autoUpdater.checkForUpdates();
+}
 function sendUpdateEvent(channel, payload) {
   const targets = [updateWin, mainWindow];
   for (const w of targets) {
@@ -568,8 +586,8 @@ function createSettingsWindow() {
     return;
   }
   settingsWindow = new BrowserWindow({
-    width: 520,
-    height: 560,
+    width: 540,
+    height: 720,
     resizable: false,
     minimizable: false,
     maximizable: false,
@@ -651,18 +669,14 @@ ipcMain.handle('dsh:update:start', (e) => {
 ipcMain.handle('app-update:set-window', (e) => { updateWin = BrowserWindow.fromWebContents(e.sender); });
 ipcMain.handle('app-update:check', async () => {
   try {
-    // 每次检查前确保代理就绪：用户手填优先，否则自动检测
-    const manual = (userSettings.proxy || '').trim();
-    if (!activeProxy) {
-      if (manual) {
-        applyProxy(manual);
-      } else {
-        const detected = await detectProxy();
-        if (detected.proxy) applyProxy(detected.proxy);
-      }
+    if (updating) return { ok: false, message: '更新检查进行中' };
+    updating = true;
+    try {
+      await checkForUpdatesWithProxy();
+      return { ok: true };
+    } finally {
+      updating = false;
     }
-    await autoUpdater.checkForUpdates();
-    return { ok: true };
   } catch (err) {
     return { ok: false, message: err.message };
   }
@@ -706,8 +720,12 @@ if (!gotLock) {
     cleanOldLogs();
     applyLoginItem();
     createWindow();
-    // 启动后 10 秒静默检查更新（仅检查，不自动下载）
-    if (app.isPackaged) setTimeout(() => autoUpdater.checkForUpdates().catch(() => {}), 10_000);
+    // 启动后 10 秒静默检查更新（走代理检测逻辑；仅检查，不自动下载）
+    if (app.isPackaged) {
+      setTimeout(async () => {
+        try { await checkForUpdatesWithProxy(); } catch { /* 静默失败 */ }
+      }, 10_000);
+    }
     app.on('activate', () => {
       if (BrowserWindow.getAllWindows().length === 0) createWindow();
       else if (mainWindow) mainWindow.show();
