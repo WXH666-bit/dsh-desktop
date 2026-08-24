@@ -9,6 +9,7 @@ const { app, BrowserWindow, Tray, Menu, shell, dialog, nativeImage, clipboard, i
 const path = require('path');
 const fs = require('fs');
 const { spawn } = require('child_process');
+const { autoUpdater } = require('electron-updater');
 
 // ---------------- 配置 ----------------
 const DEFAULT_CONFIG = {
@@ -48,6 +49,37 @@ try {
 } catch (e) {
   console.warn('读取 config.json 失败，使用默认配置：', e.message);
 }
+
+// ---------------- 应用更新（electron-updater + GitHub Releases） ----------------
+autoUpdater.autoDownload = false; // 由用户在设置页确认后再下载
+autoUpdater.autoInstallOnAppQuit = true;
+
+let updateWin = null; // 接收更新进度事件的窗口
+function sendUpdateEvent(channel, payload) {
+  const targets = [updateWin, mainWindow];
+  for (const w of targets) {
+    if (w && !w.isDestroyed()) {
+      try { w.webContents.send(channel, payload); } catch { /* ignore */ }
+    }
+  }
+}
+
+autoUpdater.on('checking-for-update', () => sendUpdateEvent('update-status', { state: 'checking' }));
+autoUpdater.on('update-available', (info) =>
+  sendUpdateEvent('update-status', { state: 'available', version: info.version, releaseNotes: typeof info.releaseNotes === 'string' ? info.releaseNotes : '' })
+);
+autoUpdater.on('update-not-available', (info) =>
+  sendUpdateEvent('update-status', { state: 'not-available', version: info.currentVersion })
+);
+autoUpdater.on('download-progress', (p) =>
+  sendUpdateEvent('update-status', { state: 'downloading', percent: p.percent, transferred: p.transferred, total: p.total })
+);
+autoUpdater.on('update-downloaded', (info) =>
+  sendUpdateEvent('update-status', { state: 'downloaded', version: info.version })
+);
+autoUpdater.on('error', (err) =>
+  sendUpdateEvent('update-status', { state: 'error', message: err ? err.message || String(err) : '未知错误' })
+);
 
 // ---------------- 用户设置（userData，可写；覆盖 config.json 默认值） ----------------
 const SETTINGS_FILE = path.join(app.getPath('userData'), 'settings.json');
@@ -506,6 +538,7 @@ function updateGlobalDsh(onData, onDone) {
 ipcMain.handle('retry-connect', () => { loadWithConnectFlow(); });
 ipcMain.handle('open-config-folder', () => { shell.showItemInFolder(CONFIG_PATH); });
 ipcMain.handle('get-target-url', () => config.targetUrl);
+ipcMain.handle('app:get-version', () => app.getVersion());
 
 // 设置相关
 ipcMain.handle('settings:get', () => ({
@@ -531,6 +564,23 @@ ipcMain.handle('dsh:update:start', (e) => {
   return { started: true };
 });
 
+// 应用更新相关
+ipcMain.handle('app-update:set-window', (e) => { updateWin = BrowserWindow.fromWebContents(e.sender); });
+ipcMain.handle('app-update:check', async () => {
+  try {
+    await autoUpdater.checkForUpdates();
+    return { ok: true };
+  } catch (err) {
+    return { ok: false, message: err.message };
+  }
+});
+ipcMain.handle('app-update:download', () => autoUpdater.downloadUpdate());
+ipcMain.handle('app-update:install', () => {
+  app.isQuitting = true;
+  killServer();
+  autoUpdater.quitAndInstall(false, true); // 不强制静默，运行安装向导
+});
+
 // ---------------- 生命周期 ----------------
 const gotLock = app.requestSingleInstanceLock();
 if (!gotLock) {
@@ -547,6 +597,8 @@ if (!gotLock) {
     cleanOldLogs();
     applyLoginItem();
     createWindow();
+    // 启动后 10 秒静默检查更新（仅检查，不自动下载）
+    if (app.isPackaged) setTimeout(() => autoUpdater.checkForUpdates().catch(() => {}), 10_000);
     app.on('activate', () => {
       if (BrowserWindow.getAllWindows().length === 0) createWindow();
       else if (mainWindow) mainWindow.show();

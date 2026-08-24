@@ -63,6 +63,8 @@ jobs:
           generate_release_notes: true
           files: |
             release/*.exe
+            release/*.exe.blockmap
             release/*.dmg
             release/*.AppImage
             release/*.deb
+            release/latest*.yml

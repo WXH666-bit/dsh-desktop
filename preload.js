@@ -14,5 +14,12 @@ contextBridge.exposeInMainWorld('dshBridge', {
   detectDsh: () => ipcRenderer.invoke('dsh:detect'),
   startDshUpdate: () => ipcRenderer.invoke('dsh:update:start'),
   onUpdateLog: (cb) => ipcRenderer.on('dsh-update-log', (_e, chunk) => cb(chunk)),
-  onUpdateDone: (cb) => ipcRenderer.on('dsh-update-done', (_e, result) => cb(result))
+  onUpdateDone: (cb) => ipcRenderer.on('dsh-update-done', (_e, result) => cb(result)),
+  // 应用更新
+  setUpdateWindow: () => ipcRenderer.invoke('app-update:set-window'),
+  checkAppUpdate: () => ipcRenderer.invoke('app-update:check'),
+  downloadAppUpdate: () => ipcRenderer.invoke('app-update:download'),
+  installAppUpdate: () => ipcRenderer.invoke('app-update:install'),
+  getAppVersion: () => ipcRenderer.invoke('app:get-version'),
+  onUpdateStatus: (cb) => ipcRenderer.on('update-status', (_e, s) => cb(s))
 });

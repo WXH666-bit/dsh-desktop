@@ -118,4 +118,77 @@
     elLog.scrollTop = elLog.scrollHeight;
     detectDsh(); // 更新后重新探测版本
   });
+
+  // ---------------- 应用更新 ----------------
+  const verEl = $('appVersion');
+  const progWrap = $('updateProgressWrap');
+  const progBar = $('updateProgressBar');
+  const progText = $('updateProgressText');
+  const btnInstall = $('btnInstallUpdate');
+  const btnCheck = $('btnCheckUpdate');
+
+  window.dshBridge.setUpdateWindow();
+
+  window.dshBridge.getAppVersion().then((v) => {
+    verEl.textContent = '当前版本：v' + v;
+  });
+
+  function updateStatusUi(s) {
+    switch (s.state) {
+      case 'checking':
+        btnCheck.disabled = true;
+        verEl.textContent = '正在检查更新…';
+        break;
+      case 'available':
+        btnCheck.disabled = false;
+        verEl.innerHTML = `发现新版本 <b style="color:var(--green)">v${s.version}</b>，点击下载`;
+        btnCheck.textContent = '下载更新';
+        btnCheck.dataset.phase = 'download';
+        break;
+      case 'not-available':
+        btnCheck.disabled = false;
+        verEl.textContent = '当前已是最新版本 v' + s.version;
+        break;
+      case 'downloading':
+        btnCheck.disabled = true;
+        progWrap.style.display = 'block';
+        progBar.style.width = (s.percent || 0).toFixed(1) + '%';
+        progText.textContent =
+          `正在下载… ${s.transferred && s.total ? formatSize(s.transferred) + ' / ' + formatSize(s.total) : ''}`;
+        break;
+      case 'downloaded':
+        progWrap.style.display = 'none';
+        btnCheck.style.display = 'none';
+        btnInstall.style.display = 'inline-block';
+        verEl.innerHTML = `新版本 <b style="color:var(--green)">v${s.version}</b> 已就绪，可立即安装`;
+        break;
+      case 'error':
+        btnCheck.disabled = false;
+        btnCheck.textContent = '检查应用更新';
+        delete btnCheck.dataset.phase;
+        progWrap.style.display = 'none';
+        verEl.textContent = '更新失败：' + (s.message || '未知错误') + '（开发模式下不可用属正常现象）';
+        break;
+    }
+  }
+
+  function formatSize(bytes) {
+    if (!bytes && bytes !== 0) return '';
+    if (bytes > 1024 * 1024) return (bytes / 1024 / 1024).toFixed(1) + ' MB';
+    return Math.round(bytes / 1024) + ' KB';
+  }
+
+  window.dshBridge.onUpdateStatus(updateStatusUi);
+
+  btnCheck.addEventListener('click', async () => {
+    if (btnCheck.dataset.phase === 'download') {
+      await window.dshBridge.downloadAppUpdate();
+    } else {
+      await window.dshBridge.checkAppUpdate();
+    }
+  });
+
+  btnInstall.addEventListener('click', () => {
+    window.dshBridge.installAppUpdate();
+  });
 })();
