@@ -5,7 +5,7 @@
  * 若目标是本机地址且服务未启动，可选自动执行 `npx @deepseek-ai/dsh web`
  * 拉起服务，等待就绪后再进入主界面；远程部署时直接填服务器地址即可。
  */
-const { app, BrowserWindow, Tray, Menu, shell, dialog, nativeImage, clipboard, ipcMain } = require('electron');
+const { app, BrowserWindow, Tray, Menu, shell, dialog, nativeImage, clipboard, ipcMain, screen } = require('electron');
 const path = require('path');
 const fs = require('fs');
 const { spawn } = require('child_process');
@@ -58,6 +58,16 @@ function log(...args) {
   fs.appendFile(LOG_FILE, line + '\n', () => {});
   console.log(line);
 }
+// 启动时清理超过 30 天的旧日志
+function cleanOldLogs(maxAgeDays = 30) {
+  try {
+    const cutoff = Date.now() - maxAgeDays * 86400_000;
+    for (const f of fs.readdirSync(LOG_DIR)) {
+      const p = path.join(LOG_DIR, f);
+      try { if (fs.statSync(p).mtimeMs < cutoff) fs.unlinkSync(p); } catch { /* ignore */ }
+    }
+  } catch { /* ignore */ }
+}
 
 // ---------------- 窗口状态记忆 ----------------
 const STATE_FILE = path.join(app.getPath('userData'), 'window-state.json');
@@ -68,6 +78,36 @@ function saveWindowState(win) {
   try {
     fs.writeFileSync(STATE_FILE, JSON.stringify(win.getNormalBounds()));
   } catch { /* ignore */ }
+}
+
+// 防抖保存窗口状态（拖拽/缩放时 resize/move 高频触发，避免同步 IO 卡顿）
+let saveStateTimer = null;
+function scheduleSaveWindowState(win) {
+  if (saveStateTimer) clearTimeout(saveStateTimer);
+  saveStateTimer = setTimeout(() => {
+    saveStateTimer = null;
+    if (win && !win.isDestroyed()) saveWindowState(win);
+  }, 500);
+}
+
+// 校验保存的窗口位置是否落在任一显示器内，避免拔掉显示器后窗口“消失”
+function isBoundsVisible(bounds) {
+  if (!bounds || !Number.isFinite(bounds.x) || !Number.isFinite(bounds.y)) return false;
+  return screen.getAllDisplays().some((d) => {
+    const a = d.workArea;
+    return (
+      bounds.x + bounds.width > a.x + 80 &&
+      bounds.y + bounds.height > a.y + 80 &&
+      bounds.x < a.x + a.width - 80 &&
+      bounds.y < a.y + a.height - 80
+    );
+  });
+}
+function loadValidWindowState() {
+  const saved = loadWindowState();
+  return isBoundsVisible(saved)
+    ? saved
+    : { width: config.width, height: config.height }; // 无效时回退默认尺寸（居中）
 }
 
 // ---------------- 工具 ----------------
@@ -140,7 +180,7 @@ let mainWindow = null;
 let tray = null;
 
 function createWindow() {
-  const saved = loadWindowState();
+  const saved = loadValidWindowState();
   mainWindow = new BrowserWindow({
     width: saved.width || config.width,
     height: saved.height || config.height,
@@ -181,8 +221,8 @@ function createWindow() {
 
   mainWindow.once('ready-to-show', () => mainWindow.show());
 
-  mainWindow.on('resize', () => saveWindowState(mainWindow));
-  mainWindow.on('move', () => saveWindowState(mainWindow));
+  mainWindow.on('resize', () => scheduleSaveWindowState(mainWindow));
+  mainWindow.on('move', () => scheduleSaveWindowState(mainWindow));
   mainWindow.on('close', (e) => {
     if (config.closeToTray && !app.isQuitting) {
       e.preventDefault();
@@ -192,13 +232,23 @@ function createWindow() {
     }
   });
 
-  // 渲染进程崩溃 → 1 秒后自动恢复
+  // 渲染进程崩溃 → 指数退避自动恢复，连续崩溃过多则停止并提示
+  let crashCount = 0;
   mainWindow.webContents.on('render-process-gone', (_e, details) => {
-    log('渲染进程异常:', details.reason, '，1 秒后自动重载');
+    crashCount++;
+    const delay = Math.min(1000 * Math.pow(2, crashCount - 1), 30000); // 1s,2s,4s...上限30s
+    if (crashCount > 5) {
+      log(`渲染进程连续崩溃 ${crashCount} 次，已停止自动恢复。原因: ${details.reason}`);
+      sendStatus('error', '页面多次异常崩溃，已停止自动恢复。\n请点击「重试连接」重新加载。');
+      return;
+    }
+    log('渲染进程异常:', details.reason, `，${delay / 1000} 秒后自动重载（第 ${crashCount} 次）`);
     setTimeout(() => {
       if (mainWindow && !mainWindow.isDestroyed()) mainWindow.reload();
-    }, 1000);
+    }, delay);
   });
+  // 正常加载成功后清零崩溃计数
+  mainWindow.webContents.on('did-finish-load', () => { crashCount = 0; });
 
   buildMenu();
   createTray();
@@ -206,39 +256,53 @@ function createWindow() {
 }
 
 // 连接流程：等待页 → 服务就绪 → 进入 DSH
+let connecting = false;
 async function loadWithConnectFlow() {
-  await mainWindow.loadFile(path.join(__dirname, 'loading.html'));
-  sendStatus('checking', '正在连接 DS Harness…');
-
-  let ok = await checkServer(config.targetUrl);
-
-  if (!ok && config.autoStartServer && isLocalUrl(config.targetUrl)) {
-    sendStatus('starting', '正在启动 DS Harness 服务…\n首次运行需要下载依赖，可能需要几分钟，请耐心等待');
-    startServer();
-    const deadline = Date.now() + (Number(config.serverTimeout) || 600) * 1000;
-    while (Date.now() < deadline && !app.isQuitting) {
-      await sleep(2000);
-      ok = await checkServer(config.targetUrl);
-      if (ok) break;
-    }
+  // 互斥：连接进行中忽略重复触发（如轮询等待期间多次点击「重试连接」）
+  if (connecting) {
+    log('连接流程已在进行中，忽略本次请求');
+    return;
   }
+  connecting = true;
+  try {
+    await mainWindow.loadFile(path.join(__dirname, 'loading.html'));
+    sendStatus('checking', '正在连接 DS Harness…');
 
-  if (ok) {
-    sendStatus('ready', '连接成功，正在进入…');
-    mainWindow.loadURL(config.targetUrl).catch((err) => {
-      log('loadURL 失败:', err.message);
-      sendStatus('error', '页面加载失败：' + err.message);
-    });
-  } else {
-    sendStatus(
-      'error',
-      `无法连接 ${config.targetUrl}\n\n` +
-        `常见原因：\n` +
-        `1) DSH 服务未启动或仍在下载依赖\n` +
-        `2) 服务实际端口与配置不一致（DSH 默认 3080，以终端输出为准）\n` +
-        `3) 远程部署地址不可达\n\n` +
-        `可修改配置文件后点击「重试连接」。`
-    );
+    let ok = await checkServer(config.targetUrl);
+
+    if (!ok && config.autoStartServer && isLocalUrl(config.targetUrl)) {
+      sendStatus('starting', '正在启动 DS Harness 服务…\n首次运行需要下载依赖，可能需要几分钟，请耐心等待');
+      startServer();
+      const deadline = Date.now() + (Number(config.serverTimeout) || 600) * 1000;
+      while (Date.now() < deadline && !app.isQuitting && mainWindow && !mainWindow.isDestroyed()) {
+        await sleep(2000);
+        ok = await checkServer(config.targetUrl);
+        if (ok) break;
+      }
+    }
+
+    // 等待期间窗口可能已被关闭（macOS 关窗不退出）
+    if (!mainWindow || mainWindow.isDestroyed()) return;
+
+    if (ok) {
+      sendStatus('ready', '连接成功，正在进入…');
+      await mainWindow.loadURL(config.targetUrl).catch((err) => {
+        log('loadURL 失败:', err.message);
+        if (!mainWindow.isDestroyed()) sendStatus('error', '页面加载失败：' + err.message);
+      });
+    } else {
+      sendStatus(
+        'error',
+        `无法连接 ${config.targetUrl}\n\n` +
+          `常见原因：\n` +
+          `1) DSH 服务未启动或仍在下载依赖\n` +
+          `2) 服务实际端口与配置不一致（DSH 默认 3080，以终端输出为准）\n` +
+          `3) 远程部署地址不可达\n\n` +
+          `可修改配置文件后点击「重试连接」。`
+      );
+    }
+  } finally {
+    connecting = false;
   }
 }
 
@@ -355,6 +419,7 @@ if (!gotLock) {
   });
 
   app.whenReady().then(() => {
+    cleanOldLogs();
     createWindow();
     app.on('activate', () => {
       if (BrowserWindow.getAllWindows().length === 0) createWindow();

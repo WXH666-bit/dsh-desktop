@@ -121,31 +121,6 @@
     <div class="tip">提示：首次启动需要下载 DSH 依赖，可能耗时几分钟，请耐心等待</div>
   </div>
 
-  <script>
-    const statusEl = document.getElementById('status');
-    const btns = document.getElementById('btns');
-    const spinner = document.querySelector('.spinner');
-
-    document.getElementById('retry').onclick = () => {
-      document.body.classList.remove('err');
-      btns.style.display = 'none';
-      spinner.style.display = 'block';
-      statusEl.textContent = '正在重新连接…';
-      if (window.dshBridge) window.dshBridge.retryConnect();
-    };
-    document.getElementById('cfg').onclick = () => {
-      if (window.dshBridge) window.dshBridge.openConfigFolder();
-    };
-
-    if (window.dshBridge) {
-      window.dshBridge.onStatus((s) => {
-        statusEl.textContent = s.text;
-        if (s.kind === 'error') {
-          document.body.classList.add('err');
-          btns.style.display = 'flex';
-        }
-      });
-    }
-  </script>
+  <script src="loading.js"></script>
 </body>
 </html>

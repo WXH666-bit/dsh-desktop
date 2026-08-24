@@ -27,6 +27,7 @@
       "main.js",
       "preload.js",
       "loading.html",
+      "loading.js",
       "assets/**/*"
     ],
     "extraResources": [
