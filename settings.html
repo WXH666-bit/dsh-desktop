@@ -1,0 +1,184 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'unsafe-inline'; script-src 'self'" />
+<title>DS Harness 设置</title>
+<style>
+  :root {
+    --bg: #0b1220;
+    --panel: #121a2e;
+    --blue: #4d6bfe;
+    --text: #e8ecf5;
+    --muted: #8a94ab;
+    --dim: #5a647d;
+    --green: #34d399;
+    --red: #ff9d9d;
+  }
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  body {
+    background: var(--bg);
+    color: var(--text);
+    font-family: -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+    font-size: 14px;
+    padding: 20px 22px;
+    user-select: none;
+  }
+  h1 { font-size: 16px; font-weight: 600; margin-bottom: 18px; }
+
+  .card {
+    background: var(--panel);
+    border-radius: 10px;
+    padding: 14px 16px;
+    margin-bottom: 12px;
+  }
+  .row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+  }
+  .row + .row { margin-top: 12px; }
+  .label { font-weight: 500; }
+  .desc { font-size: 12px; color: var(--muted); margin-top: 3px; line-height: 1.5; }
+
+  /* 开关 */
+  .switch { position: relative; width: 42px; height: 24px; flex-shrink: 0; cursor: pointer; }
+  .switch input { opacity: 0; width: 0; height: 0; }
+  .slider {
+    position: absolute; inset: 0;
+    background: #2a3450;
+    border-radius: 24px;
+    transition: background 0.15s ease;
+  }
+  .slider::before {
+    content: "";
+    position: absolute;
+    width: 18px; height: 18px;
+    left: 3px; top: 3px;
+    background: #fff;
+    border-radius: 50%;
+    transition: transform 0.15s ease;
+  }
+  .switch input:checked + .slider { background: var(--blue); }
+  .switch input:checked + .slider::before { transform: translateX(18px); }
+  .switch input:disabled + .slider { opacity: 0.4; cursor: not-allowed; }
+
+  /* 分段选择 */
+  .seg { display: flex; border: 1px solid #2a3450; border-radius: 8px; overflow: hidden; flex-shrink: 0; }
+  .seg button {
+    padding: 6px 14px;
+    background: transparent;
+    color: var(--muted);
+    border: none;
+    cursor: pointer;
+    font-size: 13px;
+    white-space: nowrap;
+  }
+  .seg button.active { background: var(--blue); color: #fff; }
+
+  select {
+    background: #1a2440;
+    color: var(--text);
+    border: 1px solid #2a3450;
+    border-radius: 8px;
+    padding: 6px 10px;
+    font-size: 13px;
+  }
+
+  .status { font-size: 12px; color: var(--dim); margin-left: 8px; flex: 1; text-align: right; }
+  .status.ok { color: var(--green); }
+  .status.bad { color: var(--red); }
+
+  /* 更新区 */
+  .update-log {
+    display: none;
+    margin-top: 12px;
+    background: #0a0f1d;
+    border: 1px solid #2a3450;
+    border-radius: 8px;
+    padding: 10px;
+    max-height: 130px;
+    overflow-y: auto;
+    font-family: Consolas, monospace;
+    font-size: 11px;
+    color: var(--muted);
+    line-height: 1.6;
+    user-select: text;
+  }
+  button.action {
+    padding: 7px 16px;
+    border-radius: 8px;
+    border: 1px solid var(--blue);
+    background: var(--blue);
+    color: #fff;
+    font-size: 13px;
+    cursor: pointer;
+    white-space: nowrap;
+  }
+  button.action:hover { opacity: 0.85; }
+  button.action:disabled { opacity: 0.4; cursor: not-allowed; }
+  button.action.ghost { background: transparent; color: var(--blue); }
+
+  .footer { margin-top: 14px; font-size: 11px; color: var(--dim); line-height: 1.7; }
+</style>
+</head>
+<body>
+  <h1>设置</h1>
+
+  <div class="card">
+    <div class="row">
+      <div>
+        <div class="label">开机自启动</div>
+        <div class="desc">登录系统后自动启动 DS Harness（当前用户）</div>
+      </div>
+      <label class="switch">
+        <input type="checkbox" id="loginItem" />
+        <span class="slider"></span>
+      </label>
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="row">
+      <div>
+        <div class="label">关闭窗口时</div>
+        <div class="desc">选择点击窗口关闭按钮时的行为</div>
+      </div>
+      <div class="seg" id="closeAction">
+        <button data-v="exit">退出进程</button>
+        <button data-v="tray">最小化到托盘</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="row">
+      <div style="flex:1">
+        <div class="label">DSH 启动方式</div>
+        <div class="desc" id="serverModeDesc"></div>
+      </div>
+      <span class="status" id="dshStatus">检测中…</span>
+      <div class="seg" id="serverMode">
+        <button data-v="npx">npx 自动获取</button>
+        <button data-v="global">全局安装的 dsh</button>
+      </div>
+    </div>
+    <div class="row" id="updateRow" style="display:none">
+      <div>
+        <div class="label">更新 DSH</div>
+        <div class="desc">执行 npm install -g @deepseek-ai/dsh@latest（仅全局安装模式可用）</div>
+      </div>
+      <button class="action ghost" id="btnUpdate">检查并更新</button>
+    </div>
+    <pre class="update-log" id="updateLog"></pre>
+  </div>
+
+  <div class="footer">
+    · 服务启动方式修改后，重启应用生效<br />
+    · npx 模式每次启动都会尝试使用最新版 DSH，无需手动更新
+  </div>
+
+  <script src="settings.js"></script>
+</body>
+</html>

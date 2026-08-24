@@ -55,7 +55,7 @@ npm start       # 启动桌面壳
 | `minWidth` / `minHeight` | `960` / `600` | 窗口最小尺寸 |
 | `zoomLevel` | `0` | 页面缩放，`1` = 120%，`-1` ≈ 83% |
 | `userAgent` | `"auto"` | `"auto"` 隐藏 Electron 标识；空字符串用默认；或填自定义 UA |
-| `closeToTray` | `false` | `true` 时关闭窗口 = 最小化到托盘 |
+| `closeToTray` | `false` | （旧字段）默认关闭行为；现在可在托盘右键「设置」中切换，用户选择保存在 userData/settings.json |
 | `allowDevtools` | `true` | 是否允许 F12 开发者工具，对外分发建议 `false` |
 
 配置文件位置：

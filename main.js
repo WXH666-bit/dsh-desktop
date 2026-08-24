@@ -49,6 +49,45 @@ try {
   console.warn('读取 config.json 失败，使用默认配置：', e.message);
 }
 
+// ---------------- 用户设置（userData，可写；覆盖 config.json 默认值） ----------------
+const SETTINGS_FILE = path.join(app.getPath('userData'), 'settings.json');
+const DEFAULT_SETTINGS = {
+  loginItem: false,        // 开机自启动
+  closeAction: 'exit',     // 'exit'=退出进程 | 'tray'=最小化到托盘
+  serverMode: 'npx'        // 'npx'=npx -y @deepseek-ai/dsh web | 'global'=dsh web（需全局安装）
+};
+let userSettings = { ...DEFAULT_SETTINGS };
+try {
+  userSettings = { ...DEFAULT_SETTINGS, ...JSON.parse(fs.readFileSync(SETTINGS_FILE, 'utf-8')) };
+} catch { /* 首次运行无此文件 */ }
+
+function saveSettings() {
+  try {
+    fs.writeFileSync(SETTINGS_FILE, JSON.stringify(userSettings, null, 2));
+  } catch (e) {
+    log('保存设置失败:', e.message);
+  }
+}
+
+// 根据服务模式返回实际启动命令
+function effectiveServerCommand() {
+  return userSettings.serverMode === 'global'
+    ? 'dsh web'
+    : (config.serverCommand || DEFAULT_CONFIG.serverCommand);
+}
+
+// 应用开机自启动设置
+function applyLoginItem() {
+  try {
+    app.setLoginItemSettings({ openAtLogin: !!userSettings.loginItem });
+  } catch (e) {
+    log('设置开机自启动失败:', e.message);
+  }
+}
+function getLoginItemStatus() {
+  try { return app.getLoginItemSettings().openAtLogin; } catch { return false; }
+}
+
 // ---------------- 日志 ----------------
 const LOG_DIR = path.join(app.getPath('userData'), 'logs');
 fs.mkdirSync(LOG_DIR, { recursive: true });
@@ -141,7 +180,9 @@ function startServer() {
   if (serverProc) return;
   const isWin = process.platform === 'win32';
   const cmd = isWin ? 'cmd' : 'sh';
-  const args = isWin ? ['/c', config.serverCommand] : ['-lc', config.serverCommand];
+  const command = effectiveServerCommand(); // 按用户选择的服务模式决定启动命令
+  const args = isWin ? ['/c', command] : ['-lc', command];
+  const label = userSettings.serverMode === 'global' ? '[dsh:global]' : '[dsh:npx]';
   try {
     // Unix 下 detached 形成独立进程组，便于退出时整组清理
     serverProc = spawn(cmd, args, {
@@ -151,11 +192,11 @@ function startServer() {
       detached: !isWin,
       env: { ...process.env }
     });
-    serverProc.stdout.on('data', (d) => log('[dsh]', String(d).trim()));
-    serverProc.stderr.on('data', (d) => log('[dsh:err]', String(d).trim()));
-    serverProc.on('error', (e) => { log('[dsh] 启动失败:', e.message); serverProc = null; });
-    serverProc.on('exit', (code) => { log('[dsh] 进程退出:', code); serverProc = null; });
-    log('已执行启动命令:', config.serverCommand);
+    serverProc.stdout.on('data', (d) => log(label, String(d).trim()));
+    serverProc.stderr.on('data', (d) => log(label + ':err', String(d).trim()));
+    serverProc.on('error', (e) => { log(label, '启动失败:', e.message); serverProc = null; });
+    serverProc.on('exit', (code) => { log(label, '进程退出:', code); serverProc = null; });
+    log('已执行启动命令:', command);
   } catch (e) {
     log('启动命令 spawn 异常:', e.message);
   }
@@ -224,7 +265,7 @@ function createWindow() {
   mainWindow.on('resize', () => scheduleSaveWindowState(mainWindow));
   mainWindow.on('move', () => scheduleSaveWindowState(mainWindow));
   mainWindow.on('close', (e) => {
-    if (config.closeToTray && !app.isQuitting) {
+    if (userSettings.closeAction === 'tray' && !app.isQuitting) {
       e.preventDefault();
       mainWindow.hide();
     } else {
@@ -386,6 +427,7 @@ function createTray() {
     tray.setContextMenu(
       Menu.buildFromTemplate([
         { label: '显示主窗口', click: () => { if (mainWindow) { mainWindow.show(); mainWindow.focus(); } } },
+        { label: '设置…', click: () => createSettingsWindow() },
         { type: 'separator' },
         { label: '退出', role: 'quit' }
       ])
@@ -401,10 +443,93 @@ function createTray() {
   }
 }
 
+// ---------------- 设置窗口 ----------------
+let settingsWindow = null;
+
+function createSettingsWindow() {
+  if (settingsWindow && !settingsWindow.isDestroyed()) {
+    settingsWindow.show();
+    settingsWindow.focus();
+    return;
+  }
+  settingsWindow = new BrowserWindow({
+    width: 520,
+    height: 560,
+    resizable: false,
+    minimizable: false,
+    maximizable: false,
+    title: 'DS Harness 设置',
+    backgroundColor: '#0b1220',
+    autoHideMenuBar: process.platform !== 'darwin',
+    webPreferences: {
+      preload: path.join(__dirname, 'preload.js'),
+      contextIsolation: true,
+      nodeIntegration: false,
+      spellcheck: false
+    }
+  });
+  settingsWindow.loadFile(path.join(__dirname, 'settings.html'));
+  settingsWindow.on('closed', () => { settingsWindow = null; });
+}
+
+// 探测全局安装的 dsh（跑 dsh --version）
+async function detectGlobalDsh() {
+  const isWin = process.platform === 'win32';
+  return new Promise((resolve) => {
+    const proc = spawn(isWin ? 'cmd' : 'sh', isWin ? ['/c', 'dsh --version'] : ['-lc', 'dsh --version'], {
+      windowsHide: true,
+      timeout: 10000
+    });
+    let out = '';
+    proc.stdout?.on('data', (d) => { out += String(d); });
+    proc.stderr?.on('data', (d) => { out += String(d); });
+    proc.on('error', () => resolve({ found: false, version: '' }));
+    proc.on('close', (code) => resolve({ found: code === 0, version: out.trim().split('\n')[0] || '' }));
+  });
+}
+
+// 全局更新 DSH：npm install -g @deepseek-ai/dsh@latest，输出流式回传给设置窗口
+function updateGlobalDsh(onData, onDone) {
+  const isWin = process.platform === 'win32';
+  const cmdText = 'npm install -g @deepseek-ai/dsh@latest';
+  const proc = spawn(isWin ? 'cmd' : 'sh', isWin ? ['/c', cmdText] : ['-lc', cmdText], {
+    cwd: app.getPath('home'),
+    windowsHide: true
+  });
+  proc.stdout?.on('data', (d) => onData(String(d)));
+  proc.stderr?.on('data', (d) => onData(String(d)));
+  proc.on('error', (e) => onDone(false, e.message));
+  proc.on('close', (code) => onDone(code === 0, `退出码 ${code}`));
+}
+
 // ---------------- IPC ----------------
 ipcMain.handle('retry-connect', () => { loadWithConnectFlow(); });
 ipcMain.handle('open-config-folder', () => { shell.showItemInFolder(CONFIG_PATH); });
 ipcMain.handle('get-target-url', () => config.targetUrl);
+
+// 设置相关
+ipcMain.handle('settings:get', () => ({
+  settings: userSettings,
+  loginItemActual: getLoginItemStatus(),
+  closeToTrayLegacy: config.closeToTray // 兼容提示：config.json 的旧字段已由设置界面取代
+}));
+ipcMain.handle('settings:set', (_e, patch) => {
+  const prevMode = userSettings.serverMode;
+  userSettings = { ...userSettings, ...(patch || {}) };
+  saveSettings();
+  applyLoginItem();
+  // 服务模式变化且正在轮询/已连接时提示用户重启应用生效
+  return { ok: true, modeChanged: prevMode !== userSettings.serverMode };
+});
+ipcMain.handle('dsh:detect', () => detectGlobalDsh());
+ipcMain.handle('dsh:update:start', (e) => {
+  const win = BrowserWindow.fromWebContents(e.sender);
+  updateGlobalDsh(
+    (chunk) => { if (win && !win.isDestroyed()) win.webContents.send('dsh-update-log', chunk); },
+    (ok, msg) => { if (win && !win.isDestroyed()) win.webContents.send('dsh-update-done', { ok, msg }); }
+  );
+  return { started: true };
+});
 
 // ---------------- 生命周期 ----------------
 const gotLock = app.requestSingleInstanceLock();
@@ -420,6 +545,7 @@ if (!gotLock) {
 
   app.whenReady().then(() => {
     cleanOldLogs();
+    applyLoginItem();
     createWindow();
     app.on('activate', () => {
       if (BrowserWindow.getAllWindows().length === 0) createWindow();

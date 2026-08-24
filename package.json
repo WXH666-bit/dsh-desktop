@@ -31,6 +31,8 @@
       "preload.js",
       "loading.html",
       "loading.js",
+      "settings.html",
+      "settings.js",
       "assets/**/*"
     ],
     "extraResources": [
