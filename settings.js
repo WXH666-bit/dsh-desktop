@@ -14,11 +14,57 @@
 
   let currentMode = 'npx';
   let dshFound = false;
+  let proxyInput = null;
+  let proxyStatus = null;
 
   function segSelect(container, value) {
     container.querySelectorAll('button').forEach((b) =>
       b.classList.toggle('active', b.dataset.v === value)
     );
+  }
+
+  function showSettingsError(message) {
+    const text = message || '设置服务不可用';
+    elDshStatus.textContent = `设置失败：${text}`;
+    elDshStatus.className = 'status bad';
+  }
+
+  async function loadSettingsIntoUi() {
+    const response = await window.dshBridge.getSettings();
+    if (!response || response.ok === false || !response.settings) {
+      throw new Error(response?.message || '设置数据格式无效');
+    }
+    const { settings, loginItemActual } = response;
+    elLogin.checked = loginItemActual !== undefined ? !!loginItemActual : !!settings.loginItem;
+    currentMode = settings.serverMode === 'global' ? 'global' : 'npx';
+    segSelect(elClose, settings.closeAction === 'tray' ? 'tray' : 'exit');
+    refreshModeUi();
+    if (proxyInput) {
+      proxyInput.value = settings.proxy || '';
+      if (proxyStatus) {
+        proxyStatus.textContent = settings.proxy ? '已配置手动代理' : '自动检测模式';
+        proxyStatus.className = 'status';
+      }
+    }
+    return response;
+  }
+
+  async function persistSetting(patch, rollback) {
+    try {
+      const result = await window.dshBridge.setSettings(patch);
+      if (!result || result.ok !== true) {
+        throw new Error(result?.message || '设置保存失败');
+      }
+      return true;
+    } catch (error) {
+      if (typeof rollback === 'function') rollback();
+      // Re-read the main-process value so a failed save cannot leave a false
+      // success state in the renderer (the fallback keeps the prior selection
+      // visible if even that read fails).
+      try { await loadSettingsIntoUi(); } catch { /* preserve rollback */ }
+      showSettingsError(error?.message || '设置保存失败');
+      return false;
+    }
   }
 
   async function detectDsh() {
@@ -60,38 +106,43 @@
 
   // 初始化：加载当前设置
   (async () => {
-    const { settings, loginItemActual } = await window.dshBridge.getSettings();
-    elLogin.checked = !!settings.loginItem;
-    // 以系统实际状态为准（用户可能在外部改过登录项）
-    if (loginItemActual !== undefined && !settings.loginItem !== !loginItemActual) {
-      elLogin.checked = !!loginItemActual;
+    try {
+      await loadSettingsIntoUi();
+      void detectDsh();
+    } catch (error) {
+      showSettingsError(error?.message || '无法读取设置');
     }
-    currentMode = settings.serverMode || 'npx';
-    segSelect(elClose, settings.closeAction === 'tray' ? 'tray' : 'exit');
-    refreshModeUi();
-    detectDsh();
   })();
 
   // 开机自启动
-  elLogin.addEventListener('change', () => {
-    window.dshBridge.setSettings({ loginItem: elLogin.checked });
+  elLogin.addEventListener('change', async () => {
+    const requested = elLogin.checked;
+    const previous = !requested;
+    elLogin.disabled = true;
+    await persistSetting({ loginItem: requested }, () => { elLogin.checked = previous; });
+    elLogin.disabled = false;
   });
 
   // 关闭行为
   elClose.querySelectorAll('button').forEach((b) =>
-    b.addEventListener('click', () => {
+    b.addEventListener('click', async () => {
+      const previous = elClose.querySelector('button.active')?.dataset.v || 'exit';
       segSelect(elClose, b.dataset.v);
-      window.dshBridge.setSettings({ closeAction: b.dataset.v });
+      await persistSetting({ closeAction: b.dataset.v }, () => segSelect(elClose, previous));
     })
   );
 
   // 服务模式
   elMode.querySelectorAll('button').forEach((b) =>
-    b.addEventListener('click', () => {
+    b.addEventListener('click', async () => {
       if (b.dataset.v === currentMode) return;
+      const previous = currentMode;
       currentMode = b.dataset.v;
-      window.dshBridge.setSettings({ serverMode: currentMode });
       refreshModeUi();
+      await persistSetting({ serverMode: currentMode }, () => {
+        currentMode = previous;
+        refreshModeUi();
+      });
     })
   );
 
@@ -101,7 +152,19 @@
     btnUpdate.textContent = '更新中…';
     elLog.style.display = 'block';
     elLog.textContent = '';
-    await window.dshBridge.startDshUpdate();
+    try {
+      const result = await window.dshBridge.startDshUpdate();
+      if (!result || result.started === false) {
+        btnUpdate.disabled = false;
+        btnUpdate.textContent = '检查并更新';
+        elLog.textContent += `\n✗ 更新请求失败（${result?.message || '操作被拒绝'}）`;
+      }
+    } catch (e) {
+      btnUpdate.disabled = false;
+      btnUpdate.textContent = '检查并更新';
+      elLog.textContent += `\n✗ 更新请求失败（${e?.message || '设置服务不可用'}）`;
+    }
+    elLog.scrollTop = elLog.scrollHeight;
   });
 
   window.dshBridge.onUpdateLog((chunk) => {
@@ -126,31 +189,88 @@
   const progText = $('updateProgressText');
   const btnInstall = $('btnInstallUpdate');
   const btnCheck = $('btnCheckUpdate');
+  const capabilityEl = $('appUpdateCapability');
 
-  window.dshBridge.setUpdateWindow();
+  let updateCapability = { updateSupported: false, updateReason: '正在检测自动更新能力…' };
+  let lastStatus = null;
 
-  window.dshBridge.getAppVersion().then((v) => {
-    verEl.textContent = '当前版本：v' + v;
-  });
+  function applyUpdateCapability(capability) {
+    updateCapability = {
+      updateSupported: !!capability?.updateSupported,
+      updateReason: capability?.updateReason || ''
+    };
+    if (updateCapability.updateSupported) {
+      capabilityEl.textContent = '自动更新：当前发行格式支持';
+      capabilityEl.style.color = 'var(--green)';
+      btnCheck.style.display = 'inline-block';
+      btnInstall.disabled = false;
+      if (!lastStatus || lastStatus.state === 'error' || lastStatus.state === 'not-available') {
+        btnCheck.disabled = false;
+      }
+    } else {
+      capabilityEl.textContent = `自动更新不可用：${updateCapability.updateReason || '当前发行格式不支持'}`;
+      capabilityEl.style.color = 'var(--red)';
+      btnCheck.disabled = true;
+      btnCheck.style.display = 'none';
+      btnInstall.disabled = true;
+      btnInstall.style.display = 'none';
+      progWrap.style.display = 'none';
+    }
+  }
+
+  function showUpdateFailure(message) {
+    const text = message || '未知错误';
+    verEl.textContent = '更新失败：' + text;
+    btnCheck.textContent = '检查应用更新';
+    delete btnCheck.dataset.phase;
+    btnCheck.style.display = updateCapability.updateSupported ? 'inline-block' : 'none';
+    btnCheck.disabled = !updateCapability.updateSupported;
+    progWrap.style.display = 'none';
+    if (!updateCapability.updateSupported) btnInstall.style.display = 'none';
+  }
+
+  function setVersionNotice(prefix, version, suffix) {
+    verEl.replaceChildren(document.createTextNode(prefix));
+    const strong = document.createElement('b');
+    strong.style.color = 'var(--green)';
+    strong.textContent = `v${String(version ?? '')}`;
+    verEl.append(strong, document.createTextNode(suffix));
+  }
 
   function updateStatusUi(s) {
+    if (!s) return;
+    lastStatus = s;
+    if (!updateCapability.updateSupported) {
+      applyUpdateCapability(updateCapability);
+      return;
+    }
     switch (s.state) {
       case 'checking':
         btnCheck.disabled = true;
+        btnCheck.style.display = 'inline-block';
+        btnCheck.textContent = '检查中…';
         verEl.textContent = '正在检查更新…';
         break;
       case 'available':
         btnCheck.disabled = false;
-        verEl.innerHTML = `发现新版本 <b style="color:var(--green)">v${s.version}</b>，点击下载`;
+        btnCheck.style.display = 'inline-block';
+        btnInstall.style.display = 'none';
+        setVersionNotice('发现新版本 ', s.version, '，点击下载');
         btnCheck.textContent = '下载更新';
         btnCheck.dataset.phase = 'download';
         break;
       case 'not-available':
         btnCheck.disabled = false;
+        btnCheck.style.display = 'inline-block';
+        btnInstall.style.display = 'none';
+        btnCheck.textContent = '检查应用更新';
+        delete btnCheck.dataset.phase;
         verEl.textContent = '当前已是最新版本 v' + s.version;
         break;
       case 'downloading':
         btnCheck.disabled = true;
+        btnCheck.style.display = 'inline-block';
+        btnInstall.style.display = 'none';
         progWrap.style.display = 'block';
         progBar.style.width = (s.percent || 0).toFixed(1) + '%';
         progText.textContent =
@@ -159,15 +279,13 @@
       case 'downloaded':
         progWrap.style.display = 'none';
         btnCheck.style.display = 'none';
+        btnCheck.disabled = true;
         btnInstall.style.display = 'inline-block';
-        verEl.innerHTML = `新版本 <b style="color:var(--green)">v${s.version}</b> 已就绪，可立即安装`;
+        btnInstall.disabled = false;
+        setVersionNotice('新版本 ', s.version, ' 已就绪，可立即安装');
         break;
       case 'error':
-        btnCheck.disabled = false;
-        btnCheck.textContent = '检查应用更新';
-        delete btnCheck.dataset.phase;
-        progWrap.style.display = 'none';
-        verEl.textContent = '更新失败：' + (s.message || '未知错误') + '（开发模式下不可用属正常现象）';
+        showUpdateFailure(s.message);
         break;
     }
   }
@@ -178,48 +296,127 @@
     return Math.round(bytes / 1024) + ' KB';
   }
 
+  // 先注册监听，再注册设置窗口；主进程会通过同一事件通道重放缓存，
+  // 避免启动检查事件在 renderer 尚未挂监听时丢失或被重复应用。
   window.dshBridge.onUpdateStatus(updateStatusUi);
 
+  (async () => {
+    try {
+      await window.dshBridge.setUpdateWindow();
+    } catch (e) {
+      showUpdateFailure(`状态通道不可用：${e?.message || '未知错误'}`);
+    }
+    try {
+      const info = await window.dshBridge.getAppVersion();
+      const normalizedInfo = typeof info === 'string'
+        ? { version: info, updateSupported: false, updateReason: '当前版本接口未提供自动更新能力信息' }
+        : info;
+      if (!normalizedInfo || typeof normalizedInfo !== 'object') throw new Error('版本信息格式无效');
+      applyUpdateCapability(normalizedInfo);
+      verEl.textContent = '当前版本：v' + (normalizedInfo.version || '未知');
+      if (lastStatus) updateStatusUi(lastStatus);
+    } catch (e) {
+      applyUpdateCapability({ updateSupported: false, updateReason: e?.message || '无法读取更新能力' });
+      verEl.textContent = '版本信息读取失败：' + (e?.message || '未知错误');
+    }
+  })();
+
   btnCheck.addEventListener('click', async () => {
-    if (btnCheck.dataset.phase === 'download') {
-      await window.dshBridge.downloadAppUpdate();
-    } else {
-      await window.dshBridge.checkAppUpdate();
+    if (!updateCapability.updateSupported) {
+      showUpdateFailure(updateCapability.updateReason);
+      return;
+    }
+    btnCheck.disabled = true;
+    const action = btnCheck.dataset.phase === 'download'
+      ? window.dshBridge.downloadAppUpdate
+      : window.dshBridge.checkAppUpdate;
+    try {
+      const result = await action();
+      if (!result || !result.ok) {
+        if (result?.updateSupported === false) applyUpdateCapability(result);
+        showUpdateFailure(result?.message || '更新操作被拒绝');
+      }
+    } catch (e) {
+      showUpdateFailure(e?.message || '更新操作失败');
     }
   });
 
-  btnInstall.addEventListener('click', () => {
-    window.dshBridge.installAppUpdate();
+  btnInstall.addEventListener('click', async () => {
+    if (!updateCapability.updateSupported) {
+      showUpdateFailure(updateCapability.updateReason);
+      return;
+    }
+    btnInstall.disabled = true;
+    try {
+      const result = await window.dshBridge.installAppUpdate();
+      if (!result || !result.ok) {
+        if (result?.updateSupported === false) applyUpdateCapability(result);
+        showUpdateFailure(result?.message || '安装操作被拒绝');
+        if (result?.retryableInstall) {
+          btnInstall.style.display = 'inline-block';
+          btnInstall.disabled = false;
+        } else if (result?.restartRequired) {
+          btnInstall.style.display = 'inline-block';
+          btnInstall.disabled = true;
+        } else {
+          btnInstall.disabled = false;
+        }
+      } else {
+        verEl.textContent = '正在重启并安装更新…';
+      }
+    } catch (e) {
+      showUpdateFailure(e?.message || '安装操作失败');
+      btnInstall.disabled = false;
+    }
   });
 
   // ---------------- 更新代理 ----------------
-  const proxyInput = $('proxyInput');
-  const proxyStatus = $('proxyStatus');
-
-  (async () => {
-    const { settings } = await window.dshBridge.getProxySetting();
-    proxyInput.value = settings.proxy || '';
-    if (!settings.proxy) proxyStatus.textContent = '自动检测模式';
-  })();
+  proxyInput = $('proxyInput');
+  proxyStatus = $('proxyStatus');
 
   $('btnProxySave').addEventListener('click', async () => {
     const v = proxyInput.value.trim();
-    await window.dshBridge.setProxySetting({ proxy: v });
-    // 立即生效并验证连通性
-    window.dshBridge.checkAppUpdate().catch(() => {}); // 触发 check 内的代理重载逻辑
-    proxyStatus.textContent = v ? '已保存，下次检查更新时生效' : '已保存（自动检测）';
+    let saved;
+    try {
+      saved = await window.dshBridge.setSettings({ proxy: v });
+    } catch (e) {
+      try { await loadSettingsIntoUi(); } catch { /* preserve the error */ }
+      proxyStatus.textContent = `保存失败：${e?.message || '设置服务不可用'}`;
+      proxyStatus.className = 'status bad';
+      return;
+    }
+    if (!saved || !saved.ok) {
+      try { await loadSettingsIntoUi(); } catch { /* preserve the error */ }
+      proxyStatus.textContent = saved?.message || '代理保存失败';
+      proxyStatus.className = 'status bad';
+      return;
+    }
+    proxyStatus.textContent = v
+      ? '已保存并立即应用'
+      : (saved.proxyMode === 'auto' ? '已保存并应用自动代理' : '已保存并使用系统代理');
     proxyStatus.className = 'status ok';
     setTimeout(() => { proxyStatus.className = 'status'; }, 4000);
   });
 
-  $('btnProxyDetect').addEventListener('click', async () => {
+  const btnProxyDetect = $('btnProxyDetect');
+  btnProxyDetect.addEventListener('click', async () => {
+    if (btnProxyDetect.disabled) return;
     proxyStatus.textContent = '检测中…';
     proxyStatus.className = 'status';
-    const r = await window.dshBridge.detectProxy(true); // force 忽略手填，探测可用代理
-    proxyStatus.textContent = `${r.source}${r.usable ? '：' + r.proxy : ''}`;
-    proxyStatus.className = 'status ' + (r.usable ? 'ok' : 'bad');
-    if (r.usable && !proxyInput.value.trim()) {
-      proxyInput.value = r.proxy; // 提示用户可保存
+    btnProxyDetect.disabled = true;
+    try {
+      const r = await window.dshBridge.detectProxy(true); // force 忽略手填，探测可用代理
+      if (!r || typeof r !== 'object') throw new Error('代理检测返回数据无效');
+      proxyStatus.textContent = `${r.source || '未检测到可用代理'}${r.usable ? '：' + r.proxy : ''}`;
+      proxyStatus.className = 'status ' + (r.usable ? 'ok' : 'bad');
+      if (r.usable && !proxyInput.value.trim()) {
+        proxyInput.value = r.proxy; // 提示用户可保存
+      }
+    } catch (error) {
+      proxyStatus.textContent = `检测失败：${error?.message || '代理服务不可用'}`;
+      proxyStatus.className = 'status bad';
+    } finally {
+      btnProxyDetect.disabled = false;
     }
   });
 })();

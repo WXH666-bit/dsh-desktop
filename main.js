@@ -5,11 +5,48 @@
  * 若目标是本机地址且服务未启动，可选自动执行 `npx @deepseek-ai/dsh web`
  * 拉起服务，等待就绪后再进入主界面；远程部署时直接填服务器地址即可。
  */
-const { app, BrowserWindow, Tray, Menu, shell, dialog, nativeImage, clipboard, ipcMain, screen } = require('electron');
+const {
+  app,
+  BrowserWindow,
+  Tray,
+  Menu,
+  shell,
+  dialog,
+  nativeImage,
+  clipboard,
+  ipcMain,
+  screen,
+  Notification,
+  autoUpdater: electronAutoUpdater
+} = require('electron');
 const path = require('path');
 const fs = require('fs');
 const { spawn } = require('child_process');
+const { pathToFileURL } = require('url');
 const { autoUpdater } = require('electron-updater');
+const {
+  DEFAULT_SETTINGS,
+  sanitizeSettings,
+  validateSettingsPatch,
+  parseWindowsProxyRegistry,
+  determineUpdateCapability,
+  logFileName,
+  isLiveHandle,
+  shouldCreateTray,
+  createOnceCompletion,
+  createScopedNavigationAuthorizer,
+  decideUpdateOperationLock,
+  isChildProcessRunning,
+  resetFailedUpdaterInstallFlag
+} = require('./runtime-helpers');
+
+const ELECTRON_UPDATER_VERSION = (() => {
+  try {
+    return require('electron-updater/package.json').version || '';
+  } catch {
+    return '';
+  }
+})();
 
 // ---------------- 配置 ----------------
 const DEFAULT_CONFIG = {
@@ -50,6 +87,50 @@ try {
   console.warn('读取 config.json 失败，使用默认配置：', e.message);
 }
 
+const PAGE_URLS = Object.freeze({
+  loading: pathToFileURL(path.join(__dirname, 'loading.html')).href,
+  settings: pathToFileURL(path.join(__dirname, 'settings.html')).href
+});
+
+// electron-updater 6.8.9 会按运行时平台/资源目录选择具体 updater：
+// Windows=NsisUpdater，Linux 默认 AppImageUpdater，resources/package-type=deb
+// 时切换为 DebUpdater。能力判断必须复用这些运行时事实，不能只看平台名，
+// 否则会把 Linux 的目录包、rpm 或 deb 错判成可更新。
+function readLinuxPackageType() {
+  if (process.platform !== 'linux' || !process.resourcesPath) return '';
+  try {
+    const identityPath = path.join(process.resourcesPath, 'package-type');
+    if (!fs.existsSync(identityPath)) return '';
+    return fs.readFileSync(identityPath, 'utf8').trim().toLowerCase();
+  } catch (e) {
+    log('读取 Linux 打包类型失败:', e.message);
+    return '';
+  }
+}
+
+function getElectronUpdaterType() {
+  try {
+    return autoUpdater && autoUpdater.constructor && autoUpdater.constructor.name
+      ? autoUpdater.constructor.name
+      : '';
+  } catch {
+    return '';
+  }
+}
+
+function getUpdateCapability() {
+  return determineUpdateCapability({
+    packaged: app.isPackaged,
+    platform: process.platform,
+    portable: !!(process.env.PORTABLE_EXECUTABLE_DIR || process.env.PORTABLE_EXECUTABLE_FILE),
+    updaterType: getElectronUpdaterType(),
+    linuxPackageType: readLinuxPackageType(),
+    appImagePath: String(process.env.APPIMAGE || '').trim(),
+    // package.json currently has no signing/notarization identity.
+    macSigned: false
+  });
+}
+
 // ---------------- 应用更新（electron-updater + GitHub Releases） ----------------
 autoUpdater.autoDownload = false; // 由用户在设置页确认后再下载
 autoUpdater.autoInstallOnAppQuit = true;
@@ -59,7 +140,7 @@ const PROXY_CANDIDATES = [
   'http://127.0.0.1:7890',   // Clash 系
   'http://127.0.0.1:7897',   // Clash Verge rev 默认
   'http://127.0.0.1:10809',  // v2rayN http
-  'http://127.0.0.1:1080',   // 通用 socks 常见端口
+  'socks5://127.0.0.1:1080', // 通用 socks 常见端口
   'http://127.0.0.1:8888',   // Fiddler 等
   'http://127.0.0.1:8118'    // Privoxy
 ];
@@ -70,9 +151,10 @@ async function testProxy(proxyUrl, timeoutMs = 2500) {
   if (!app.isReady()) return false;
   let ses = null;
   try {
-    // 固定分区复用同一会话，避免随机分区在内存中累积
+    // 固定分区复用同一会话，避免随机分区在内存中累积；切换代理前丢弃旧连接。
     ses = session.fromPartition('proxy-test');
-    await ses.setProxy({ proxyRules: proxyUrl });
+    if (typeof ses.closeAllConnections === 'function') await ses.closeAllConnections();
+    await ses.setProxy({ mode: 'fixed_servers', proxyRules: proxyUrl });
     return await new Promise((resolve) => {
       const t = setTimeout(() => { try { req.abort(); } catch {} resolve(false); }, timeoutMs);
       let settled = false;
@@ -86,8 +168,31 @@ async function testProxy(proxyUrl, timeoutMs = 2500) {
   } catch {
     return false;
   } finally {
-    try { if (ses) ses.clearStorageData(); } catch { /* ignore */ }
+    try {
+      if (ses && typeof ses.closeAllConnections === 'function') await ses.closeAllConnections();
+      if (ses) await ses.clearStorageData();
+    } catch { /* ignore */ }
   }
+}
+
+const WINDOWS_INTERNET_SETTINGS_KEY = 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings';
+
+async function readWindowsSystemProxy() {
+  if (process.platform !== 'win32') return '';
+  return new Promise((resolve) => {
+    let proc;
+    try {
+      proc = spawn('reg', ['query', WINDOWS_INTERNET_SETTINGS_KEY], { windowsHide: true });
+    } catch {
+      resolve('');
+      return;
+    }
+    let out = '';
+    proc.stdout?.on('data', (d) => { out += String(d); });
+    proc.stderr?.on('data', (d) => { out += String(d); });
+    proc.on('error', () => resolve(''));
+    proc.on('close', (code) => resolve(code === 0 ? parseWindowsProxyRegistry(out) : ''));
+  });
 }
 
 // 依次：用户手填 → 环境变量 → 系统代理(注册表) → 常见本地端口探测
@@ -97,21 +202,8 @@ async function detectProxy() {
   if (envProxy && (await testProxy(envProxy))) return { proxy: envProxy, source: '环境变量' };
   // 2) Windows 注册表里的系统代理
   if (process.platform === 'win32') {
-    const sysProxy = await new Promise((resolve) => {
-      const p = spawn('reg', ['query', 'HKCU\\Internet Settings', '/v', 'ProxyServer'], { windowsHide: true });
-      let out = '';
-      p.stdout.on('data', (d) => { out += String(d); });
-      p.on('error', () => resolve(''));
-      p.on('close', () => {
-        const m = out.match(/ProxyServer\s+REG_SZ\s+(\S+)/);
-        resolve(m ? m[1] : '');
-      });
-    });
-    if (sysProxy) {
-      // 注册表值可能是 host:port 形式，补全协议
-      const normalized = /^https?:\/\//.test(sysProxy) ? sysProxy : 'http://' + sysProxy;
-      if (await testProxy(normalized)) return { proxy: normalized, source: '系统代理' };
-    }
+    const sysProxy = await readWindowsSystemProxy();
+    if (sysProxy && (await testProxy(sysProxy))) return { proxy: sysProxy, source: '系统代理' };
   }
   // 3) 常见本地代理端口逐个试
   for (const candidate of PROXY_CANDIDATES) {
@@ -120,85 +212,448 @@ async function detectProxy() {
   return { proxy: '', source: '' };
 }
 
-let activeProxy = ''; // 当前生效的代理
-function applyProxy(proxyUrl) {
-  activeProxy = proxyUrl || '';
-  try {
-    if (proxyUrl) {
-      // electron-updater 的网络会话走该代理；主窗口会话不受影响（DSH 页面直连本地服务）
-      autoUpdater.netSession.setProxy({ proxyRules: proxyUrl });
-    } else {
-      autoUpdater.netSession.setProxy({}); // 清除，回退系统默认
+let activeProxy = ''; // 最近一次成功应用的固定代理；失效时保留，仅由 activeProxyMode 表示不可复用
+let activeProxyMode = 'uninitialized'; // uninitialized | manual | auto | system
+let proxyApplyQueue = Promise.resolve();
+let proxyGeneration = 0;
+
+function currentManualProxy() {
+  return String(userSettings.proxy || '').trim();
+}
+
+function isCurrentProxyGeneration(generation, manualProxy) {
+  return generation === proxyGeneration && currentManualProxy() === manualProxy;
+}
+
+async function applyProxy(proxyUrl, mode = 'system', token = null) {
+  const normalized = String(proxyUrl || '').trim();
+  const requestedMode = normalized ? (mode === 'manual' ? 'manual' : 'auto') : 'system';
+  const proxyConfig = normalized
+    ? { mode: 'fixed_servers', proxyRules: normalized }
+    : { mode: 'system' };
+  const run = async () => {
+    // A detection can spend several seconds probing candidates.  If a save
+    // changed the setting while it was waiting in the queue, do not apply the
+    // stale result after the newer manual value.
+    if (token && !isCurrentProxyGeneration(token.generation, token.manualProxy)) {
+      return { ok: false, stale: true, proxy: activeProxy, mode: activeProxyMode };
     }
-    log('更新代理已应用:', proxyUrl || '(无)');
-  } catch (e) {
-    log('应用代理失败:', e.message);
-  }
+    try {
+      const ses = autoUpdater.netSession;
+      await ses.setProxy(proxyConfig);
+      if (typeof ses.closeAllConnections === 'function') await ses.closeAllConnections();
+      if (token && !isCurrentProxyGeneration(token.generation, token.manualProxy)) {
+        return { ok: false, stale: true, proxy: activeProxy, mode: activeProxyMode };
+      }
+      // 只有 setProxy 与连接清理都成功后才改变可观测状态。
+      activeProxy = normalized;
+      activeProxyMode = requestedMode;
+      log('更新代理已应用:', normalized || '(系统代理)', `mode=${requestedMode}`);
+      return { ok: true, proxy: normalized, mode: requestedMode };
+    } catch (e) {
+      const message = e && e.message ? e.message : String(e);
+      log('应用代理失败:', message);
+      throw e;
+    }
+  };
+  // 同一 updater session 上串行切换，避免清空与设置固定代理交错。
+  const next = proxyApplyQueue.then(run, run);
+  proxyApplyQueue = next.catch(() => {});
+  return next;
 }
 
 let updateWin = null; // 接收更新进度事件的窗口
 
 let updating = false; // 防止检查/下载重入
+let appUpdateDownloaded = false; // 只有收到 update-downloaded 后才允许安装
+let updateInstallRetryable = false;
+let updateInstallState = 'idle'; // idle | starting | started | failed-restart
+let dshUpdating = false; // 防止全局 DSH 更新并发启动多个 npm 进程
+let dshUpdateProc = null; // 全局 DSH 安装子进程；退出/应用更新会检查并终止它
+let dshUpdateCompletion = null;
 async function ensureProxy() {
-  // 手填优先；与当前生效的不同则重新应用；无手填且未应用过则自动检测
-  const manual = (userSettings.proxy || '').trim();
-  if (manual) {
-    if (manual !== activeProxy) applyProxy(manual);
-    return;
-  }
-  if (!activeProxy) {
-    const detected = await detectProxy();
-    if (detected.proxy) applyProxy(detected.proxy);
-  }
-}
-async function checkForUpdatesWithProxy() {
-  await ensureProxy();
-  return autoUpdater.checkForUpdates();
-}
-function sendUpdateEvent(channel, payload) {
-  const targets = [updateWin, mainWindow];
-  for (const w of targets) {
-    if (w && !w.isDestroyed()) {
-      try { w.webContents.send(channel, payload); } catch { /* ignore */ }
+  // 手填优先。每轮都捕获设置代数；探测/应用期间若设置发生变化，
+  // 丢弃该轮结果并从最新配置重新开始。
+  for (;;) {
+    const generation = proxyGeneration;
+    const manual = currentManualProxy();
+    const token = { generation, manualProxy: manual };
+    if (manual) {
+      if (activeProxyMode === 'manual' && manual === activeProxy) {
+        return { ok: true, proxy: activeProxy, mode: 'manual' };
+      }
+      try {
+        const applied = await applyProxy(manual, 'manual', token);
+        if (!applied.stale) return applied;
+      } catch (err) {
+        if (isCurrentProxyGeneration(generation, manual)) throw err;
+      }
+      continue;
+    }
+
+    // 已稳定的自动代理/系统代理可直接复用；清空手填时
+    // invalidateProxyState() 会先将状态置为 uninitialized，强制重探测。
+    if (activeProxyMode === 'auto' || activeProxyMode === 'system') {
+      return { ok: true, proxy: activeProxy, mode: activeProxyMode };
+    }
+    let detected;
+    try {
+      detected = await detectProxy();
+    } catch (err) {
+      if (isCurrentProxyGeneration(generation, manual)) throw err;
+      continue;
+    }
+    if (!isCurrentProxyGeneration(generation, manual)) continue;
+    try {
+      const applied = detected.proxy
+        ? await applyProxy(detected.proxy, 'auto', token)
+        : await applyProxy('', 'system', token);
+      if (!applied.stale) return { ...applied, source: detected.proxy ? detected.source : '系统代理' };
+    } catch (err) {
+      if (isCurrentProxyGeneration(generation, manual)) throw err;
     }
   }
 }
 
-autoUpdater.on('checking-for-update', () => sendUpdateEvent('update-status', { state: 'checking' }));
-autoUpdater.on('update-available', (info) =>
-  sendUpdateEvent('update-status', { state: 'available', version: info.version, releaseNotes: typeof info.releaseNotes === 'string' ? info.releaseNotes : '' })
-);
-autoUpdater.on('update-not-available', (info) =>
-  sendUpdateEvent('update-status', { state: 'not-available', version: info.currentVersion })
-);
-autoUpdater.on('download-progress', (p) =>
-  sendUpdateEvent('update-status', { state: 'downloading', percent: p.percent, transferred: p.transferred, total: p.total })
-);
-autoUpdater.on('update-downloaded', (info) =>
-  sendUpdateEvent('update-status', { state: 'downloaded', version: info.version })
-);
-autoUpdater.on('error', (err) =>
-  sendUpdateEvent('update-status', { state: 'error', message: err ? err.message || String(err) : '未知错误' })
-);
+async function detectProxyForSettings(force) {
+  for (;;) {
+    const generation = proxyGeneration;
+    const manual = currentManualProxy();
+    if (manual && !force) {
+      const usable = await testProxy(manual);
+      if (isCurrentProxyGeneration(generation, manual)) {
+        return { proxy: manual, source: '手动指定', mode: 'manual', usable };
+      }
+      continue;
+    }
+    const detected = await detectProxy();
+    if (isCurrentProxyGeneration(generation, manual)) {
+      return {
+        proxy: detected.proxy,
+        source: detected.source || '未检测到可用代理',
+        mode: detected.proxy ? 'auto' : 'system',
+        usable: !!detected.proxy
+      };
+    }
+    // A manual save wins over an in-flight forced probe. Report the current
+    // value instead of allowing the old auto/system result to reach the UI.
+    const latestManual = currentManualProxy();
+    if (latestManual) {
+      const usable = await testProxy(latestManual);
+      if (isCurrentProxyGeneration(proxyGeneration, latestManual)) {
+        return { proxy: latestManual, source: '手动指定', mode: 'manual', usable };
+      }
+    }
+    // A cleared value starts a fresh probe under the new generation.
+  }
+}
+
+async function checkForUpdatesWithProxy() {
+  const capability = getUpdateCapability();
+  if (!capability.updateSupported) {
+    return { ok: false, ...capability, message: capability.updateReason };
+  }
+  await ensureProxy();
+  await autoUpdater.checkForUpdates();
+  return { ok: true, ...capability };
+}
+
+function invalidateProxyState() {
+  // 不在设置变更时抢先改写 updater session；下一次 ensureProxy 会按新配置重配。
+  activeProxyMode = 'uninitialized';
+  proxyGeneration++;
+}
+
+async function applyConfiguredProxy(proxyUrl) {
+  invalidateProxyState();
+  // 非空手填立即应用；清空手填也在本次保存中重新探测，避免依赖
+  // app-update:check（开发模式/便携版可能禁用更新）而留下旧代理状态。
+  return await ensureProxy();
+}
+
+let lastUpdateStatus = null;
+let lastNotifiedAvailableVersion = '';
+let trayUpdateVersion = '';
+
+function openSettingsForUpdateNotice() {
+  trayUpdateVersion = '';
+  const currentTray = tray;
+  try { if (isLiveHandle(currentTray)) currentTray.setToolTip('DS Harness'); } catch { /* ignore */ }
+  try {
+    if (!app.isQuitting) openSettingsWindow();
+  } catch (e) { log('打开更新设置失败:', e.message); }
+}
+
+function isSettingsWindowVisible() {
+  try {
+    return isLiveHandle(settingsWindow) && settingsWindow.isVisible()
+      && !(typeof settingsWindow.isMinimized === 'function' && settingsWindow.isMinimized());
+  } catch { return false; }
+}
+
+function showTrayUpdateNotice(status) {
+  const currentTray = tray;
+  if (!isLiveHandle(currentTray)) {
+    if (tray === currentTray) tray = null;
+    return false;
+  }
+  const versionKey = String(status.version || 'available');
+  const body = status.version ? `发现新版本 v${status.version}，点击托盘图标打开设置下载` : '发现新版本，点击托盘图标打开设置下载';
+  trayUpdateVersion = versionKey;
+  try {
+    currentTray.setToolTip(`DS Harness — ${body}`);
+    if (typeof currentTray.displayBalloon === 'function') {
+      currentTray.displayBalloon({ title: 'DS Harness 有可用更新', content: body });
+    }
+    return true;
+  } catch (e) {
+    trayUpdateVersion = '';
+    log('显示托盘更新提示失败:', e.message);
+    return false;
+  }
+}
+
+function notifyUpdateAvailable(status) {
+  const versionKey = String(status.version || 'available');
+  if (isSettingsWindowVisible()) {
+    // 设置页已直接收到 available 状态，不需要再提示；同一版本后续检查
+    // 也不应在用户刚看过设置页后重复弹出通知。
+    lastNotifiedAvailableVersion = versionKey;
+    return;
+  }
+  if (versionKey === lastNotifiedAvailableVersion) return;
+  let notified = false;
+  try {
+    if (Notification && typeof Notification.isSupported === 'function' && Notification.isSupported()) {
+      const notification = new Notification({
+        title: 'DS Harness 有可用更新',
+        body: status.version ? `发现新版本 v${status.version}，点击打开设置下载` : '发现新版本，点击打开设置下载',
+        icon: getIconPath()
+      });
+      notification.on('click', openSettingsForUpdateNotice);
+      notification.show();
+      notified = true;
+    }
+  } catch (e) {
+    log('显示系统更新通知失败:', e.message);
+  }
+  if (!notified) notified = showTrayUpdateNotice(status);
+  if (notified) lastNotifiedAvailableVersion = versionKey;
+}
+
+function sendUpdateErrorIfNeeded(result) {
+  if (result && !result.ok && result.updateSupported !== false && result.message
+    && !(lastUpdateStatus && lastUpdateStatus.state === 'error' && lastUpdateStatus.message === result.message)) {
+    sendUpdateEvent('update-status', { state: 'error', message: result.message });
+  }
+}
+
+function sendUpdateEvent(channel, payload) {
+  if (channel === 'update-status') lastUpdateStatus = { ...payload };
+  const w = updateWin;
+  if (hasLiveWebContents(w)) {
+    try { w.webContents.send(channel, payload); } catch { /* ignore */ }
+  }
+  if (channel === 'update-status' && payload && payload.state === 'available') notifyUpdateAvailable(payload);
+}
+
+function getUpdateOperationLock(operation) {
+  return decideUpdateOperationLock({
+    operation,
+    updating,
+    dshUpdating: isDshUpdateRunning(),
+    installState: updateInstallState
+  });
+}
+
+// `downloadUpdate()` remains locked until its Promise's finally block.  If
+// electron-updater emitted update-downloaded just before that Promise settled,
+// replay the downloaded state after releasing the lock so the settings UI can
+// safely expose the install action.
+function finishAppUpdateOperation() {
+  updating = false;
+  if (appUpdateDownloaded && lastUpdateStatus && lastUpdateStatus.state === 'downloaded') {
+    sendUpdateEvent('update-status', { ...lastUpdateStatus });
+  }
+}
+
+async function checkAppUpdateOperation() {
+  const capability = getUpdateCapability();
+  if (!capability.updateSupported) return { ok: false, ...capability, message: capability.updateReason };
+  const lock = getUpdateOperationLock('app-check');
+  if (!lock.ok) return { ok: false, ...capability, ...lock };
+
+  updating = true;
+  try {
+    return await checkForUpdatesWithProxy();
+  } catch (err) {
+    const result = { ok: false, ...capability, message: err && err.message ? err.message : String(err) };
+    sendUpdateErrorIfNeeded(result);
+    return result;
+  } finally {
+    finishAppUpdateOperation();
+  }
+}
+
+function updateInstallFailure(capability, message, installStarted = false, extra = {}) {
+  return { ok: false, ...capability, installStarted, message, ...extra };
+}
+
+// electron-updater 6.8.9 的 BaseUpdater.quitAndInstall() 返回 void，无法
+// 区分 install() 返回 false 与已启动安装器。其运行时实例仍公开提供同步
+// install()：该调用返回 true 后才会进入各平台 doInstall() 的成功路径。
+// 这里复现 quitAndInstall(false, *) 的 setImmediate(before-quit/app.quit)
+// 生命周期，并把应用/服务退出延后到确认 true 之后。
+function startDownloadedUpdateInstall(capability) {
+  if (updateInstallState !== 'idle') {
+    return updateInstallFailure(
+      capability,
+      updateInstallState === 'started'
+        ? '更新安装已启动'
+        : (updateInstallState === 'failed-restart' ? '安装失败；请重启应用后重试' : '更新安装请求进行中'),
+      updateInstallState === 'started',
+      updateInstallState === 'failed-restart' ? { restartRequired: true } : {}
+    );
+  }
+
+  const install = autoUpdater && autoUpdater.install;
+  if (typeof install !== 'function') {
+    return updateInstallFailure(capability, '当前更新器不提供可确认的安装接口');
+  }
+
+  updateInstallState = 'starting';
+  updateInstallRetryable = false;
+  let installed;
+  try {
+    // quitAndInstall(false, true) intentionally uses autoRunAppAfterInstall
+    // for the non-silent path; pass the same value to the public runtime
+    // install() method rather than reaching into updater private fields.
+    installed = install.call(autoUpdater, false, autoUpdater.autoRunAppAfterInstall);
+  } catch (err) {
+    const reset = resetFailedUpdaterInstallFlag(autoUpdater, ELECTRON_UPDATER_VERSION);
+    updateInstallState = reset ? 'idle' : 'failed-restart';
+    updateInstallRetryable = reset;
+    appUpdateDownloaded = reset;
+    return updateInstallFailure(
+      capability,
+      reset
+        ? '更新安装器启动失败，可在当前会话重试'
+        : '更新安装器启动失败；请重启应用后重试',
+      false,
+      reset ? { retryableInstall: true } : { restartRequired: true }
+    );
+  }
+
+  if (!installed) {
+    // BaseUpdater.install() dispatches the updater error and returns false.
+    // BaseUpdater.quitAndInstall() resets quitAndInstallCalled on this path,
+    // while a direct install() call does not; reproduce that 6.8.9 reset only
+    // after the guarded runtime/version check.  If the check cannot be made,
+    // keep the current-session install button disabled and require a restart.
+    const reset = resetFailedUpdaterInstallFlag(autoUpdater, ELECTRON_UPDATER_VERSION);
+    updateInstallState = reset ? 'idle' : 'failed-restart';
+    updateInstallRetryable = reset;
+    appUpdateDownloaded = reset;
+    return updateInstallFailure(
+      capability,
+      reset
+        ? '更新安装器未能启动，可在当前会话重试'
+        : '更新安装器未能启动；请重启应用后重试',
+      false,
+      reset ? { retryableInstall: true } : { restartRequired: true }
+    );
+  }
+
+  updateInstallState = 'started';
+  appUpdateDownloaded = false;
+  app.isQuitting = true;
+  killServer();
+  setImmediate(() => {
+    try {
+      // BaseUpdater.quitAndInstall() emits this event before app.quit(); it is
+      // needed by Electron consumers that distinguish an update quit.
+      if (electronAutoUpdater && typeof electronAutoUpdater.emit === 'function') {
+        electronAutoUpdater.emit('before-quit-for-update');
+      }
+      app.quit();
+    } catch (err) {
+      log('触发更新退出失败:', err && err.message ? err.message : String(err));
+    }
+  });
+  return { ok: true, ...capability, installStarted: true };
+}
+
+autoUpdater.on('checking-for-update', () => {
+  appUpdateDownloaded = false;
+  updateInstallRetryable = false;
+  sendUpdateEvent('update-status', { state: 'checking' });
+});
+autoUpdater.on('update-available', (info) => {
+  appUpdateDownloaded = false;
+  updateInstallRetryable = false;
+  sendUpdateEvent('update-status', {
+    state: 'available',
+    version: info.version,
+    releaseNotes: typeof info.releaseNotes === 'string' ? info.releaseNotes : ''
+  });
+});
+autoUpdater.on('update-not-available', (info) => {
+  appUpdateDownloaded = false;
+  updateInstallRetryable = false;
+  sendUpdateEvent('update-status', {
+    state: 'not-available',
+    version: app.getVersion(),
+    latestVersion: info && info.version
+  });
+});
+autoUpdater.on('download-progress', (p) => {
+  appUpdateDownloaded = false;
+  updateInstallRetryable = false;
+  sendUpdateEvent('update-status', {
+    state: 'downloading',
+    percent: p.percent,
+    transferred: p.transferred,
+    total: p.total
+  });
+});
+autoUpdater.on('update-downloaded', (info) => {
+  appUpdateDownloaded = true;
+  updateInstallRetryable = false;
+  updateInstallState = 'idle';
+  const status = { state: 'downloaded', version: info.version };
+  // Keep the downloaded snapshot cached while an explicit download operation
+  // still owns the update lock.  finishAppUpdateOperation() releases that lock
+  // and sends the cached state once, when installing is actually safe.
+  if (updating) lastUpdateStatus = status;
+  else sendUpdateEvent('update-status', status);
+});
+autoUpdater.on('error', (err) => {
+  // A failed direct install may emit error after install() returned false.
+  // Keep the downloaded update available only for the guarded 6.8.9 reset
+  // path; an unknown updater remains restart-required for this session.
+  const retryableFailure = updateInstallRetryable;
+  if (!retryableFailure) appUpdateDownloaded = false;
+  updateInstallRetryable = false;
+  if (updateInstallState === 'starting') updateInstallState = 'idle';
+  sendUpdateEvent('update-status', { state: 'error', message: err ? err.message || String(err) : '未知错误' });
+});
 
 // ---------------- 用户设置（userData，可写；覆盖 config.json 默认值） ----------------
 const SETTINGS_FILE = path.join(app.getPath('userData'), 'settings.json');
-const DEFAULT_SETTINGS = {
-  loginItem: false,        // 开机自启动
-  closeAction: 'exit',     // 'exit'=退出进程 | 'tray'=最小化到托盘
-  serverMode: 'npx',       // 'npx'=npx -y @deepseek-ai/dsh web | 'global'=dsh web（需全局安装）
-  proxy: ''                // 更新用的代理地址（如 http://127.0.0.1:7890）；空=自动检测
-};
+// 设置校验/清洗规则位于 runtime-helpers.js，主进程与 node:test 共用同一实现。
+
 let userSettings = { ...DEFAULT_SETTINGS };
 try {
-  userSettings = { ...DEFAULT_SETTINGS, ...JSON.parse(fs.readFileSync(SETTINGS_FILE, 'utf-8')) };
+  userSettings = sanitizeSettings(JSON.parse(fs.readFileSync(SETTINGS_FILE, 'utf-8')));
 } catch { /* 首次运行无此文件 */ }
 
 function saveSettings() {
   try {
     fs.writeFileSync(SETTINGS_FILE, JSON.stringify(userSettings, null, 2));
+    return { ok: true };
   } catch (e) {
     log('保存设置失败:', e.message);
+    return { ok: false, message: e && e.message ? e.message : String(e) };
   }
 }
 
@@ -213,8 +668,10 @@ function effectiveServerCommand() {
 function applyLoginItem() {
   try {
     app.setLoginItemSettings({ openAtLogin: !!userSettings.loginItem });
+    return { ok: true };
   } catch (e) {
     log('设置开机自启动失败:', e.message);
+    return { ok: false, message: e && e.message ? e.message : String(e) };
   }
 }
 function getLoginItemStatus() {
@@ -223,12 +680,29 @@ function getLoginItemStatus() {
 
 // ---------------- 日志 ----------------
 const LOG_DIR = path.join(app.getPath('userData'), 'logs');
-fs.mkdirSync(LOG_DIR, { recursive: true });
-const LOG_FILE = path.join(LOG_DIR, `dsh-desktop-${new Date().toISOString().slice(0, 10)}.log`);
+let logWriteFailureReported = false;
+function reportLogFailure(prefix, error) {
+  // Logging must never call log() again: a read-only/full userData directory
+  // should degrade to console diagnostics instead of recursing or crashing.
+  if (logWriteFailureReported) return;
+  logWriteFailureReported = true;
+  try { console.warn(prefix, error && error.message ? error.message : String(error)); } catch { /* ignore */ }
+}
+
 function log(...args) {
-  const line = `[${new Date().toLocaleString()}] ${args.join(' ')}`;
-  fs.appendFile(LOG_FILE, line + '\n', () => {});
-  console.log(line);
+  const now = new Date();
+  const line = `[${now.toLocaleString()}] ${args.join(' ')}`;
+  try {
+    // Resolve the filename for every write so a long-running process switches
+    // files automatically after local midnight.
+    fs.mkdirSync(LOG_DIR, { recursive: true });
+    fs.appendFile(path.join(LOG_DIR, logFileName(now)), line + '\n', (error) => {
+      if (error) reportLogFailure('写入日志失败:', error);
+    });
+  } catch (error) {
+    reportLogFailure('创建日志目录失败:', error);
+  }
+  try { console.log(line); } catch { /* ignore */ }
 }
 // 启动时清理超过 30 天的旧日志
 function cleanOldLogs(maxAgeDays = 30) {
@@ -258,7 +732,7 @@ function scheduleSaveWindowState(win) {
   if (saveStateTimer) clearTimeout(saveStateTimer);
   saveStateTimer = setTimeout(() => {
     saveStateTimer = null;
-    if (win && !win.isDestroyed()) saveWindowState(win);
+    if (isLiveHandle(win)) saveWindowState(win);
   }, 500);
 }
 
@@ -289,6 +763,109 @@ function isLocalUrl(u) {
   return /^https?:\/\/(127\.0\.0\.1|localhost|\[::1\])(:|\/|$)/i.test(u);
 }
 
+function isHttpUrl(u) {
+  try {
+    const protocol = new URL(u).protocol;
+    return protocol === 'http:' || protocol === 'https:';
+  } catch {
+    return false;
+  }
+}
+
+// A target page must never be able to navigate itself back to loading.html.
+// The only exception is the short scope opened by loadInternalLoadingPage()
+// for an application-owned loadFile() call.  The scope is one-shot and is
+// revoked when that load operation settles, preventing a stale global boolean
+// from authorizing a later remote redirect.
+// A stack keeps nested loadFile() calls independent.  Each caller owns one
+// scope, so a redirect can consume only a token created by that explicit
+// application call; no renderer/current-URL state is used as authorization.
+const loadingNavigationScopes = new WeakMap();
+
+function beginInternalLoadingNavigation(win) {
+  if (!isLiveHandle(win)) throw new Error('窗口不可用');
+  const scope = createScopedNavigationAuthorizer(PAGE_URLS.loading);
+  scope.begin();
+  const scopes = loadingNavigationScopes.get(win) || [];
+  scopes.push(scope);
+  loadingNavigationScopes.set(win, scopes);
+  return scope;
+}
+
+function consumeInternalLoadingNavigation(win, u) {
+  if (u !== PAGE_URLS.loading) return false;
+  const scopes = loadingNavigationScopes.get(win);
+  if (!scopes || !scopes.length) return false;
+  // Prefer the most recently opened scope when nested/overlapping calls are
+  // unwinding.  A consumed scope is removed immediately; its finally block
+  // may still run later and will only revoke that same scope.
+  for (let i = scopes.length - 1; i >= 0; i--) {
+    const scope = scopes[i];
+    if (!scope.consume(u)) continue;
+    scopes.splice(i, 1);
+    if (!scopes.length) loadingNavigationScopes.delete(win);
+    return true;
+  }
+  return false;
+}
+
+async function loadInternalLoadingPage(win) {
+  const scope = beginInternalLoadingNavigation(win);
+  try {
+    return await win.loadFile(path.join(__dirname, 'loading.html'));
+  } finally {
+    const scopes = loadingNavigationScopes.get(win);
+    if (scopes) {
+      const index = scopes.indexOf(scope);
+      if (index >= 0) scopes.splice(index, 1);
+      if (scopes.length) {
+        loadingNavigationScopes.set(win, scopes);
+      } else {
+        loadingNavigationScopes.delete(win);
+      }
+    }
+    scope.end();
+  }
+}
+
+function isMainPageNavigationAllowed(u, win) {
+  if (u === PAGE_URLS.loading) {
+    // Exact loading.html navigations are authorized only by the one-shot
+    // scope opened immediately around an application-owned loadFile().  In
+    // particular, do not inspect the current document URL: during a remote
+    // 30x it may still report loading.html and would otherwise bless it.
+    return consumeInternalLoadingNavigation(win, u);
+  }
+  try {
+    const candidate = new URL(u);
+    const target = new URL(config.targetUrl);
+    // 目标页可以在自己的 origin 内导航（例如 DSH 的 SPA 路由），但不能离开该 origin。
+    return isHttpUrl(u) && candidate.origin === target.origin;
+  } catch {
+    return false;
+  }
+}
+
+function isTopLevelNavigation(event, win) {
+  try {
+    return isLiveHandle(win) && (!event.frame || event.frame === win.webContents.mainFrame);
+  } catch {
+    return false;
+  }
+}
+
+function handleMainNavigation(event, u, win) {
+  if (!isTopLevelNavigation(event, win) || isMainPageNavigationAllowed(u, win)) return;
+  event.preventDefault();
+  if (isHttpUrl(u)) {
+    shell.openExternal(u).catch((err) => log('打开外部链接失败:', err.message));
+  }
+}
+
+function handleSettingsNavigation(event, u, win) {
+  if (isTopLevelNavigation(event, win) && u !== PAGE_URLS.settings) event.preventDefault();
+}
+
 async function checkServer(urlStr, timeoutMs = 3000) {
   try {
     const ac = new AbortController();
@@ -304,6 +881,39 @@ async function checkServer(urlStr, timeoutMs = 3000) {
 function getIconPath() {
   const p = path.join(__dirname, 'assets', 'icon.png');
   return fs.existsSync(p) ? p : undefined;
+}
+
+function getTrayColorIconPath() {
+  // Linux tray hosts commonly request a 2x source on HiDPI panels; Windows
+  // expects the compact 16px source. Both are derived from the same color icon.
+  const size = process.platform === 'linux' ? '32x32.png' : '16x16.png';
+  const preferred = path.join(__dirname, 'assets', 'linux-icons', size);
+  if (fs.existsSync(preferred)) return preferred;
+  const fallback = path.join(__dirname, 'assets', 'linux-icons', '16x16.png');
+  if (fs.existsSync(fallback)) return fallback;
+  return getIconPath();
+}
+
+function getTrayTemplateIconPath() {
+  if (process.platform !== 'darwin') return undefined;
+  const p = path.join(__dirname, 'assets', 'trayTemplate@2x.png');
+  return fs.existsSync(p) ? p : undefined;
+}
+
+function createTrayImage() {
+  const templatePath = getTrayTemplateIconPath();
+  const iconPath = templatePath || getTrayColorIconPath();
+  if (!iconPath) return nativeImage.createEmpty();
+  try {
+    const image = nativeImage.createFromPath(iconPath);
+    if (image.isEmpty()) throw new Error(`托盘图标为空: ${iconPath}`);
+    if (templatePath && process.platform === 'darwin') image.setTemplateImage(true);
+    return image;
+  } catch (error) {
+    log('读取托盘图标失败:', error && error.message ? error.message : String(error));
+    const fallbackPath = getIconPath();
+    return fallbackPath ? nativeImage.createFromPath(fallbackPath).resize({ width: 16, height: 16 }) : nativeImage.createEmpty();
+  }
 }
 
 // ---------------- DSH 服务管理 ----------------
@@ -353,9 +963,42 @@ function killServer() {
 let mainWindow = null;
 let tray = null;
 
+function focusWindow(win) {
+  if (!isLiveHandle(win)) return false;
+  try {
+    win.show();
+    win.focus();
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function showMainWindow() {
+  if (app.isQuitting) return false;
+  if (!isLiveHandle(mainWindow)) {
+    if (!app.isReady()) return false;
+    createWindow();
+  }
+  return focusWindow(mainWindow);
+}
+
+function hasLiveWebContents(win) {
+  if (!isLiveHandle(win) || !win.webContents) return false;
+  try { return !win.webContents.isDestroyed(); } catch { return false; }
+}
+
 function createWindow() {
+  if (isLiveHandle(mainWindow)) {
+    focusWindow(mainWindow);
+    return mainWindow;
+  }
+  // A destroyed BrowserWindow must not remain the target of a later lifecycle
+  // callback (activate/second-instance/close). Clear it before constructing a
+  // replacement.
+  mainWindow = null;
   const saved = loadValidWindowState();
-  mainWindow = new BrowserWindow({
+  const win = new BrowserWindow({
     width: saved.width || config.width,
     height: saved.height || config.height,
     x: Number.isFinite(saved.x) ? saved.x : undefined,
@@ -371,10 +1014,16 @@ function createWindow() {
       preload: path.join(__dirname, 'preload.js'),
       contextIsolation: true,
       nodeIntegration: false,
+      sandbox: true,
       spellcheck: false,
-      zoomFactor: Math.pow(1.2, config.zoomLevel || 0)
+      zoomFactor: Math.pow(1.2, config.zoomLevel || 0),
+      // Sandboxed preloads normally provide the `url` module, but keep an
+      // explicit main-process canonical URL as a fallback for Electron
+      // builds where pathToFileURL is unavailable in the preload sandbox.
+      additionalArguments: [`--dsh-loading-page-url=${encodeURIComponent(PAGE_URLS.loading)}`]
     }
   });
+  mainWindow = win;
 
   // UA 处理：默认隐藏 Electron 标识，避免部分 Web 应用做 UA 检测
   if (config.userAgent === 'auto') {
@@ -388,27 +1037,44 @@ function createWindow() {
   }
 
   // 新窗口/外部链接 → 系统默认浏览器打开
-  mainWindow.webContents.setWindowOpenHandler(({ url: u }) => {
+  win.webContents.setWindowOpenHandler(({ url: u }) => {
     if (/^https?:/i.test(u)) shell.openExternal(u);
     return { action: 'deny' };
   });
 
-  mainWindow.once('ready-to-show', () => mainWindow.show());
+  // 顶层页面只能停留在等待页或目标页同源；其它 HTTP(S) 链接交给系统浏览器。
+  win.webContents.on('will-navigate', (event, u) => handleMainNavigation(event, u, win));
+  win.webContents.on('will-redirect', (event, u) => handleMainNavigation(event, u, win));
 
-  mainWindow.on('resize', () => scheduleSaveWindowState(mainWindow));
-  mainWindow.on('move', () => scheduleSaveWindowState(mainWindow));
-  mainWindow.on('close', (e) => {
+  win.once('ready-to-show', () => focusWindow(win));
+
+  win.on('resize', () => scheduleSaveWindowState(win));
+  win.on('move', () => scheduleSaveWindowState(win));
+  win.on('close', (e) => {
+    if (mainWindow !== win) return;
     if (userSettings.closeAction === 'tray' && !app.isQuitting) {
       e.preventDefault();
-      mainWindow.hide();
+      try { if (isLiveHandle(win)) win.hide(); } catch { /* ignore */ }
     } else {
-      saveWindowState(mainWindow);
+      saveWindowState(win);
+      // On macOS window-all-closed intentionally does not quit.  The explicit
+      // "退出进程" setting must therefore request app termination here.
+      if (process.platform === 'darwin' && userSettings.closeAction === 'exit' && !app.isQuitting) {
+        app.isQuitting = true;
+        try { app.quit(); } catch (error) {
+          log('退出应用失败:', error && error.message ? error.message : String(error));
+        }
+      }
     }
+  });
+  win.on('closed', () => {
+    if (mainWindow === win) mainWindow = null;
+    if (updateWin === win) updateWin = null;
   });
 
   // 渲染进程崩溃 → 指数退避自动恢复，连续崩溃过多则停止并提示
   let crashCount = 0;
-  mainWindow.webContents.on('render-process-gone', (_e, details) => {
+  win.webContents.on('render-process-gone', (_e, details) => {
     crashCount++;
     const delay = Math.min(1000 * Math.pow(2, crashCount - 1), 30000); // 1s,2s,4s...上限30s
     if (crashCount > 5) {
@@ -418,28 +1084,45 @@ function createWindow() {
     }
     log('渲染进程异常:', details.reason, `，${delay / 1000} 秒后自动重载（第 ${crashCount} 次）`);
     setTimeout(() => {
-      if (mainWindow && !mainWindow.isDestroyed()) mainWindow.reload();
+      if (isLiveHandle(win) && mainWindow === win) {
+        try { win.reload(); } catch { /* ignore */ }
+      }
     }, delay);
   });
   // 正常加载成功后清零崩溃计数
-  mainWindow.webContents.on('did-finish-load', () => { crashCount = 0; });
+  win.webContents.on('did-finish-load', () => { crashCount = 0; });
 
   buildMenu();
   createTray();
-  loadWithConnectFlow();
+  loadWithConnectFlow().catch((error) => {
+    log('连接流程异常:', error && error.message ? error.message : String(error));
+  });
+  return win;
 }
 
 // 连接流程：等待页 → 服务就绪 → 进入 DSH
 let connecting = false;
+let connectingWindow = null;
 async function loadWithConnectFlow() {
   // 互斥：连接进行中忽略重复触发（如轮询等待期间多次点击「重试连接」）
   if (connecting) {
-    log('连接流程已在进行中，忽略本次请求');
-    return;
+    if (connectingWindow === mainWindow) {
+      log('连接流程已在进行中，忽略本次请求');
+      return;
+    }
+    // A previous window may have been closed while its readiness probe was
+    // still unwinding. Let that flow release the lock before starting the new
+    // window's flow, instead of leaving the replacement blank.
+    while (connecting && !app.isQuitting) await sleep(50);
+    if (app.isQuitting) return;
+    return loadWithConnectFlow();
   }
   connecting = true;
+  const win = mainWindow;
+  connectingWindow = win;
   try {
-    await mainWindow.loadFile(path.join(__dirname, 'loading.html'));
+    if (!isLiveHandle(win) || mainWindow !== win) return;
+    await loadInternalLoadingPage(win);
     sendStatus('checking', '正在连接 DS Harness…');
 
     let ok = await checkServer(config.targetUrl);
@@ -448,7 +1131,7 @@ async function loadWithConnectFlow() {
       sendStatus('starting', '正在启动 DS Harness 服务…\n首次运行需要下载依赖，可能需要几分钟，请耐心等待');
       startServer();
       const deadline = Date.now() + (Number(config.serverTimeout) || 600) * 1000;
-      while (Date.now() < deadline && !app.isQuitting && mainWindow && !mainWindow.isDestroyed()) {
+      while (Date.now() < deadline && !app.isQuitting && isLiveHandle(win) && mainWindow === win) {
         await sleep(2000);
         ok = await checkServer(config.targetUrl);
         if (ok) break;
@@ -456,13 +1139,13 @@ async function loadWithConnectFlow() {
     }
 
     // 等待期间窗口可能已被关闭（macOS 关窗不退出）
-    if (!mainWindow || mainWindow.isDestroyed()) return;
+    if (!isLiveHandle(win) || mainWindow !== win) return;
 
     if (ok) {
       sendStatus('ready', '连接成功，正在进入…');
-      await mainWindow.loadURL(config.targetUrl).catch((err) => {
+      await win.loadURL(config.targetUrl).catch((err) => {
         log('loadURL 失败:', err.message);
-        if (!mainWindow.isDestroyed()) sendStatus('error', '页面加载失败：' + err.message);
+        if (isLiveHandle(win) && mainWindow === win) sendStatus('error', '页面加载失败：' + err.message);
       });
     } else {
       sendStatus(
@@ -477,12 +1160,13 @@ async function loadWithConnectFlow() {
     }
   } finally {
     connecting = false;
+    connectingWindow = null;
   }
 }
 
 function sendStatus(kind, text) {
-  if (mainWindow && !mainWindow.isDestroyed() && !mainWindow.webContents.isDestroyed()) {
-    mainWindow.webContents.send('conn-status', { kind, text });
+  if (hasLiveWebContents(mainWindow)) {
+    try { mainWindow.webContents.send('conn-status', { kind, text }); } catch { /* ignore */ }
   }
   log('[status]', kind, text.replace(/\n/g, ' | '));
 }
@@ -496,6 +1180,7 @@ function buildMenu() {
           label: app.name,
           submenu: [
             { role: 'about' },
+            { label: '设置…', accelerator: 'CmdOrCtrl+,', click: () => openSettingsWindow() },
             { type: 'separator' },
             { role: 'hide' },
             { role: 'hideOthers' },
@@ -507,7 +1192,12 @@ function buildMenu() {
     {
       label: '文件',
       submenu: [
-        { label: '重新加载', accelerator: 'CmdOrCtrl+R', click: () => { if (mainWindow) mainWindow.reload(); } },
+        { label: '重新加载', accelerator: 'CmdOrCtrl+R', click: () => {
+          if (isLiveHandle(mainWindow)) {
+            try { mainWindow.reload(); } catch { /* ignore */ }
+          }
+        } },
+        ...(!isMac ? [{ label: '设置…', accelerator: 'CmdOrCtrl+,', click: () => openSettingsWindow() }] : []),
         { type: 'separator' },
         isMac ? { role: 'close' } : { role: 'quit' }
       ]
@@ -532,16 +1222,22 @@ function buildMenu() {
         { type: 'separator' },
         {
           label: '关于',
-          click: () =>
-            dialog.showMessageBox(mainWindow, {
-              type: 'info',
-              title: '关于',
-              message: 'DS Harness 桌面版',
-              detail:
-                '桌面壳：内嵌浏览器内核渲染 DSH Web UI\n' +
-                '目标地址：' + config.targetUrl + '\n' +
-                '配置文件：' + CONFIG_PATH
-            })
+          click: () => {
+            try {
+              const parent = isLiveHandle(mainWindow) ? mainWindow : undefined;
+              dialog.showMessageBox(parent, {
+                type: 'info',
+                title: '关于',
+                message: 'DS Harness 桌面版',
+                detail:
+                  '桌面壳：内嵌浏览器内核渲染 DSH Web UI\n' +
+                  '目标地址：' + config.targetUrl + '\n' +
+                  '配置文件：' + CONFIG_PATH
+              }).catch((error) => log('打开关于窗口失败:', error && error.message ? error.message : String(error)));
+            } catch (error) {
+              log('打开关于窗口失败:', error && error.message ? error.message : String(error));
+            }
+          }
         }
       ]
     }
@@ -549,43 +1245,108 @@ function buildMenu() {
   Menu.setApplicationMenu(Menu.buildFromTemplate(template));
 }
 
-function createTray() {
+function refreshTray(trayInstance) {
+  if (!isLiveHandle(trayInstance)) {
+    if (tray === trayInstance) tray = null;
+    return false;
+  }
   try {
-    const iconPath = getIconPath();
-    const img = iconPath
-      ? nativeImage.createFromPath(iconPath).resize({ width: 16, height: 16 })
-      : nativeImage.createEmpty();
-    tray = new Tray(img);
-    tray.setToolTip('DS Harness');
-    tray.setContextMenu(
+    trayInstance.setToolTip(trayUpdateVersion ? 'DS Harness — 有可用更新' : 'DS Harness');
+    trayInstance.setContextMenu(
       Menu.buildFromTemplate([
-        { label: '显示主窗口', click: () => { if (mainWindow) { mainWindow.show(); mainWindow.focus(); } } },
-        { label: '设置…', click: () => createSettingsWindow() },
+        { label: '显示主窗口', click: () => showMainWindow() },
+        { label: '设置…', click: () => openSettingsWindow() },
         { type: 'separator' },
         { label: '退出', role: 'quit' }
       ])
     );
-    tray.on('click', () => {
-      if (mainWindow) {
-        if (mainWindow.isVisible()) mainWindow.focus();
-        else mainWindow.show();
-      }
+    return true;
+  } catch (error) {
+    log('刷新托盘失败:', error && error.message ? error.message : String(error));
+    return false;
+  }
+}
+
+function createTray() {
+  // createWindow() runs on startup and can run again after macOS activate;
+  // never create a second native Tray while the existing one is alive.
+  if (!shouldCreateTray(tray)) {
+    refreshTray(tray);
+    return tray;
+  }
+  tray = null;
+  let createdTray = null;
+  try {
+    const img = createTrayImage();
+    createdTray = new Tray(img);
+    tray = createdTray;
+    if (!refreshTray(createdTray)) throw new Error('托盘初始化失败');
+    createdTray.on('destroyed', () => {
+      if (tray === createdTray) tray = null;
     });
-  } catch (e) {
-    log('托盘创建失败:', e.message);
+    createdTray.on('balloon-click', openSettingsForUpdateNotice);
+    createdTray.on('click', () => {
+      if (!isLiveHandle(createdTray)) {
+        if (tray === createdTray) tray = null;
+        return;
+      }
+      if (trayUpdateVersion && !isSettingsWindowVisible()) {
+        openSettingsForUpdateNotice();
+        return;
+      }
+      focusWindow(mainWindow);
+    });
+    return createdTray;
+  } catch (error) {
+    if (tray === createdTray) tray = null;
+    try { if (isLiveHandle(createdTray)) createdTray.destroy(); } catch { /* ignore */ }
+    log('托盘创建失败:', error && error.message ? error.message : String(error));
+    return null;
+  }
+}
+
+function destroyTray() {
+  const currentTray = tray;
+  // Clear first so late click/balloon callbacks cannot reuse a destroyed Tray.
+  tray = null;
+  if (!isLiveHandle(currentTray)) return;
+  try { currentTray.destroy(); } catch (error) {
+    log('销毁托盘失败:', error && error.message ? error.message : String(error));
   }
 }
 
 // ---------------- 设置窗口 ----------------
 let settingsWindow = null;
 
-function createSettingsWindow() {
-  if (settingsWindow && !settingsWindow.isDestroyed()) {
-    settingsWindow.show();
-    settingsWindow.focus();
+// IPC 只能由对应 BrowserWindow 的顶层、预期本地页面发起。
+// 这会拒绝目标 DSH 页面、嵌套 frame，以及任何其它 file:// 页面。
+function isAuthorizedFrame(event, expectedWindow, expectedPageUrl) {
+  try {
+    if (!hasLiveWebContents(expectedWindow)) return false;
+    if (!event || event.sender !== expectedWindow.webContents) return false;
+    const frame = event.senderFrame;
+    return !!frame && frame === event.sender.mainFrame && frame.url === expectedPageUrl;
+  } catch {
+    return false;
+  }
+}
+
+function requireAuthorizedFrame(event, windowKind) {
+  const expectedWindow = windowKind === 'main' ? mainWindow : settingsWindow;
+  const expectedPageUrl = windowKind === 'main' ? PAGE_URLS.loading : PAGE_URLS.settings;
+  if (!isAuthorizedFrame(event, expectedWindow, expectedPageUrl)) {
+    throw new Error('未授权的 IPC 调用');
+  }
+}
+
+function openSettingsWindow() {
+  if (app.isQuitting) return null;
+  if (isLiveHandle(settingsWindow)) {
+    focusWindow(settingsWindow);
     return;
   }
-  settingsWindow = new BrowserWindow({
+  settingsWindow = null;
+  const win = new BrowserWindow({
     width: 540,
     height: 720,
     resizable: false,
@@ -593,16 +1354,27 @@ function createSettingsWindow() {
     maximizable: false,
     title: 'DS Harness 设置',
     backgroundColor: '#0b1220',
+    icon: getIconPath(),
     autoHideMenuBar: process.platform !== 'darwin',
     webPreferences: {
-      preload: path.join(__dirname, 'preload.js'),
+      preload: path.join(__dirname, 'settings-preload.js'),
       contextIsolation: true,
       nodeIntegration: false,
+      sandbox: true,
       spellcheck: false
     }
   });
-  settingsWindow.loadFile(path.join(__dirname, 'settings.html'));
-  settingsWindow.on('closed', () => { settingsWindow = null; });
+  settingsWindow = win;
+  win.webContents.on('will-navigate', (event, u) => handleSettingsNavigation(event, u, win));
+  win.webContents.on('will-redirect', (event, u) => handleSettingsNavigation(event, u, win));
+  win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+  win.loadFile(path.join(__dirname, 'settings.html')).catch((error) => {
+    log('设置窗口加载失败:', error && error.message ? error.message : String(error));
+  });
+  win.on('closed', () => {
+    if (updateWin === win) updateWin = null;
+    if (settingsWindow === win) settingsWindow = null;
+  });
 }
 
 // 探测全局安装的 dsh（跑 dsh --version）
@@ -623,85 +1395,262 @@ async function detectGlobalDsh() {
 
 // 全局更新 DSH：npm install -g @deepseek-ai/dsh@latest，输出流式回传给设置窗口
 function updateGlobalDsh(onData, onDone) {
+  if (dshUpdating || isChildProcessRunning(dshUpdateProc)) {
+    onDone(false, 'DSH 更新进行中');
+    return null;
+  }
   const isWin = process.platform === 'win32';
   const cmdText = 'npm install -g @deepseek-ai/dsh@latest';
-  const proc = spawn(isWin ? 'cmd' : 'sh', isWin ? ['/c', cmdText] : ['-lc', cmdText], {
-    cwd: app.getPath('home'),
-    windowsHide: true
+  dshUpdating = true;
+  let proc = null;
+  const complete = createOnceCompletion((ok, message) => {
+    if (dshUpdateProc === proc) dshUpdateProc = null;
+    if (dshUpdateCompletion === complete) dshUpdateCompletion = null;
+    dshUpdating = false;
+    onDone(ok, message);
   });
-  proc.stdout?.on('data', (d) => onData(String(d)));
-  proc.stderr?.on('data', (d) => onData(String(d)));
-  proc.on('error', (e) => onDone(false, e.message));
-  proc.on('close', (code) => onDone(code === 0, `退出码 ${code}`));
+  dshUpdateCompletion = complete;
+  try {
+    proc = spawn(isWin ? 'cmd' : 'sh', isWin ? ['/c', cmdText] : ['-lc', cmdText], {
+      cwd: app.getPath('home'),
+      windowsHide: true,
+      // Keep the npm shell in its own group on Unix so shutdown can terminate
+      // npm and its descendants together.
+      detached: !isWin
+    });
+    dshUpdateProc = proc;
+    proc.stdout?.on('data', (d) => onData(String(d)));
+    proc.stderr?.on('data', (d) => onData(String(d)));
+    proc.once('error', (e) => complete(false, e && e.message ? e.message : String(e)));
+    proc.once('close', (code) => complete(code === 0, `退出码 ${code}`));
+  } catch (error) {
+    complete(false, error && error.message ? error.message : String(error));
+    throw error;
+  }
+  return proc;
+}
+
+function isDshUpdateRunning() {
+  return dshUpdating || isChildProcessRunning(dshUpdateProc);
+}
+
+function stopGlobalDshUpdate(reason = '应用正在退出') {
+  const proc = dshUpdateProc;
+  const complete = dshUpdateCompletion;
+  // Complete first so renderer/UI state and the global guard are released even
+  // if the child never delivers a close event after termination.
+  if (complete) complete(false, reason);
+  dshUpdateProc = null;
+  dshUpdateCompletion = null;
+  dshUpdating = false;
+  if (!proc || !isChildProcessRunning(proc)) return;
+  try {
+    if (isWin32()) {
+      spawn('taskkill', ['/pid', String(proc.pid), '/T', '/F'], {
+        windowsHide: true,
+        stdio: 'ignore'
+      });
+    } else if (typeof proc.kill === 'function') {
+      process.kill(-proc.pid, 'SIGTERM');
+    }
+  } catch (error) {
+    log('停止 DSH 更新进程时出错:', error && error.message ? error.message : String(error));
+  }
+}
+
+function isWin32() {
+  return process.platform === 'win32';
 }
 
 // ---------------- IPC ----------------
-ipcMain.handle('retry-connect', () => { loadWithConnectFlow(); });
-ipcMain.handle('open-config-folder', () => { shell.showItemInFolder(CONFIG_PATH); });
-ipcMain.handle('get-target-url', () => config.targetUrl);
-ipcMain.handle('app:get-version', () => app.getVersion());
+ipcMain.handle('retry-connect', (e) => {
+  requireAuthorizedFrame(e, 'main');
+  return loadWithConnectFlow();
+});
+ipcMain.handle('open-config-folder', (e) => {
+  requireAuthorizedFrame(e, 'main');
+  shell.showItemInFolder(CONFIG_PATH);
+});
+ipcMain.handle('app:get-version', (e) => {
+  requireAuthorizedFrame(e, 'settings');
+  return { version: app.getVersion(), ...getUpdateCapability() };
+});
 
 // 设置相关
-ipcMain.handle('settings:get', () => ({
-  settings: userSettings,
-  loginItemActual: getLoginItemStatus(),
-  closeToTrayLegacy: config.closeToTray // 兼容提示：config.json 的旧字段已由设置界面取代
-}));
-ipcMain.handle('settings:set', (_e, patch) => {
-  const prevMode = userSettings.serverMode;
-  userSettings = { ...userSettings, ...(patch || {}) };
-  saveSettings();
-  applyLoginItem();
-  // 服务模式变化且正在轮询/已连接时提示用户重启应用生效
-  return { ok: true, modeChanged: prevMode !== userSettings.serverMode };
+ipcMain.handle('settings:get', (e) => {
+  requireAuthorizedFrame(e, 'settings');
+  return {
+    ok: true,
+    settings: { ...userSettings },
+    loginItemActual: getLoginItemStatus(),
+    closeToTrayLegacy: config.closeToTray // 兼容提示：config.json 的旧字段已由设置界面取代
+  };
 });
-ipcMain.handle('dsh:detect', () => detectGlobalDsh());
+ipcMain.handle('settings:set', async (e, patch) => {
+  requireAuthorizedFrame(e, 'settings');
+  const validation = validateSettingsPatch(patch);
+  if (!validation.ok) return validation;
+
+  const prevMode = userSettings.serverMode;
+  const hasProxyPatch = Object.prototype.hasOwnProperty.call(validation.patch, 'proxy');
+  const prevProxy = userSettings.proxy;
+  const previousSettings = userSettings;
+  userSettings = { ...userSettings, ...validation.patch };
+  const persisted = saveSettings();
+  if (!persisted.ok) {
+    userSettings = previousSettings;
+    return { ok: false, message: `保存设置失败：${persisted.message || '无法写入设置文件'}` };
+  }
+  const loginItemResult = applyLoginItem();
+  if (Object.prototype.hasOwnProperty.call(validation.patch, 'loginItem') && !loginItemResult.ok) {
+    userSettings = previousSettings;
+    const rollback = saveSettings();
+    return {
+      ok: false,
+      message: `开机自启动应用失败：${loginItemResult.message || '系统拒绝设置'}${rollback.ok ? '' : '；且回滚保存失败'}`
+    };
+  }
+  // 服务模式变化且正在轮询/已连接时提示用户重启应用生效
+  const result = { ok: true, modeChanged: prevMode !== userSettings.serverMode };
+  if (hasProxyPatch) {
+    const requestedProxy = validation.patch.proxy;
+    const proxyChanged = prevProxy !== requestedProxy;
+    // 仅在目标已经稳定应用时复用；相同的磁盘值若仍是
+    // uninitialized（例如刚启动或上次应用失败），仍必须实际应用。
+    const proxyStable = requestedProxy
+      ? activeProxyMode === 'manual' && activeProxy === requestedProxy
+      : (activeProxyMode === 'auto' || activeProxyMode === 'system');
+    // Saving an empty value explicitly switches back to automatic mode. Even
+    // when the previous value was already empty, re-probe so a newly started
+    // system/local proxy is not hidden behind a cached result.
+    const shouldApplyProxy = proxyChanged || !proxyStable || !requestedProxy;
+    if (!shouldApplyProxy) {
+      result.proxyApplied = activeProxyMode !== 'uninitialized';
+      result.proxyMode = activeProxyMode;
+    } else {
+      try {
+        const proxyResult = await applyConfiguredProxy(requestedProxy);
+        result.proxyApplied = !!proxyResult.ok;
+        result.proxyMode = proxyResult.mode;
+      } catch (err) {
+        result.proxyApplied = false;
+        result.proxyMode = activeProxyMode;
+        result.ok = false;
+        result.saved = true;
+        result.message = `设置已保存，但代理应用失败：${err && err.message ? err.message : String(err)}`;
+      }
+    }
+  }
+  return result;
+});
+ipcMain.handle('dsh:detect', (e) => {
+  requireAuthorizedFrame(e, 'settings');
+  return detectGlobalDsh();
+});
 ipcMain.handle('dsh:update:start', (e) => {
-  const win = BrowserWindow.fromWebContents(e.sender);
-  updateGlobalDsh(
-    (chunk) => { if (win && !win.isDestroyed()) win.webContents.send('dsh-update-log', chunk); },
-    (ok, msg) => { if (win && !win.isDestroyed()) win.webContents.send('dsh-update-done', { ok, msg }); }
-  );
+  requireAuthorizedFrame(e, 'settings');
+  const lock = getUpdateOperationLock('dsh');
+  if (!lock.ok) return { started: false, message: lock.message, retryable: !!lock.retryable };
+  if (app.isQuitting) {
+    return { started: false, message: '应用更新正在安装或应用正在退出' };
+  }
+
+  const win = settingsWindow;
+  let completed = false;
+  const done = (ok, msg) => {
+    if (completed) return;
+    completed = true;
+    dshUpdating = false;
+    if (hasLiveWebContents(win)) {
+      try { win.webContents.send('dsh-update-done', { ok, msg }); } catch { /* ignore */ }
+    }
+  };
+  try {
+    const proc = updateGlobalDsh(
+      (chunk) => {
+        if (hasLiveWebContents(win)) {
+          try { win.webContents.send('dsh-update-log', chunk); } catch { /* ignore */ }
+        }
+      },
+      done
+    );
+    if (!proc) return { started: false, message: 'DSH 更新进行中' };
+  } catch (err) {
+    done(false, err.message);
+    return { started: false, message: err.message };
+  }
   return { started: true };
 });
 
 // 应用更新相关
-ipcMain.handle('app-update:set-window', (e) => { updateWin = BrowserWindow.fromWebContents(e.sender); });
-ipcMain.handle('app-update:check', async () => {
+ipcMain.handle('app-update:set-window', (e) => {
+  requireAuthorizedFrame(e, 'settings');
+  updateWin = settingsWindow;
+  // The renderer registers onUpdateStatus before invoking this handler. Replay
+  // the snapshot through that one event channel; future statuses use the same
+  // settingsWindow channel. Returning the snapshot as well would duplicate it
+  // and could let a newer event be overwritten by a late Promise continuation.
+  if (lastUpdateStatus && hasLiveWebContents(updateWin)) {
+    try { updateWin.webContents.send('update-status', lastUpdateStatus); } catch { /* ignore */ }
+  }
+  return { ok: true };
+});
+ipcMain.handle('app-update:check', async (e) => {
+  requireAuthorizedFrame(e, 'settings');
+  return checkAppUpdateOperation();
+});
+ipcMain.handle('app-update:download', async (e) => {
+  requireAuthorizedFrame(e, 'settings');
+  const capability = getUpdateCapability();
+  if (!capability.updateSupported) return { ok: false, ...capability, message: capability.updateReason };
+  const lock = getUpdateOperationLock('app-download');
+  if (!lock.ok) return { ok: false, ...capability, ...lock };
+  updating = true;
   try {
-    if (updating) return { ok: false, message: '更新检查进行中' };
-    updating = true;
-    try {
-      await checkForUpdatesWithProxy();
-      return { ok: true };
-    } finally {
-      updating = false;
-    }
+    appUpdateDownloaded = false;
+    await autoUpdater.downloadUpdate();
+    return { ok: true, ...capability };
   } catch (err) {
-    return { ok: false, message: err.message };
+    const result = { ok: false, ...capability, message: err && err.message ? err.message : String(err) };
+    sendUpdateErrorIfNeeded(result);
+    return result;
+  } finally {
+    finishAppUpdateOperation();
   }
 });
-ipcMain.handle('app-update:download', () => autoUpdater.downloadUpdate());
-ipcMain.handle('app-update:install', () => {
-  app.isQuitting = true;
-  killServer();
-  autoUpdater.quitAndInstall(false, true); // 不强制静默，运行安装向导
+ipcMain.handle('app-update:install', (e) => {
+  requireAuthorizedFrame(e, 'settings');
+  const capability = getUpdateCapability();
+  if (!capability.updateSupported) return { ok: false, ...capability, message: capability.updateReason };
+  const lock = getUpdateOperationLock('app-install');
+  if (!lock.ok) {
+    return updateInstallFailure(capability, lock.message, !!lock.installStarted, {
+      retryableInstall: !!lock.retryableInstall,
+      ...(lock.restartRequired ? { restartRequired: true } : {})
+    });
+  }
+  if (updateInstallState !== 'idle') {
+    return updateInstallFailure(
+      capability,
+      updateInstallState === 'started'
+        ? '更新安装已启动'
+        : (updateInstallState === 'failed-restart' ? '安装失败；请重启应用后重试' : '更新安装请求进行中'),
+      updateInstallState === 'started',
+      updateInstallState === 'failed-restart' ? { restartRequired: true } : {}
+    );
+  }
+  if (!appUpdateDownloaded) return { ok: false, ...capability, message: '更新尚未下载完成' };
+  const result = startDownloadedUpdateInstall(capability);
+  if (!result.ok) sendUpdateErrorIfNeeded(result);
+  return result;
 });
 
-// 代理设置
-ipcMain.handle('proxy:detect', async (_e, force) => {
-  // force=true 忽略缓存重新探测；否则手填优先
-  const manual = (userSettings.proxy || '').trim();
-  if (manual && !force) {
-    const ok = await testProxy(manual);
-    return { proxy: manual, source: '手动指定', usable: ok };
-  }
-  const detected = await detectProxy();
-  return {
-    proxy: detected.proxy,
-    source: detected.source || '未检测到可用代理',
-    usable: !!detected.proxy
-  };
+// 代理探测（设置保存复用 settings:get/settings:set，不再提供重复别名）
+ipcMain.handle('proxy:detect', async (e, force) => {
+  requireAuthorizedFrame(e, 'settings');
+  // force=true 忽略当前手填值开始探测；detectProxyForSettings 会在异步
+  // 探测返回后重新核对 generation，避免旧结果覆盖期间保存的手动值。
+  return detectProxyForSettings(!!force);
 });
 
 // ---------------- 生命周期 ----------------
@@ -710,35 +1659,49 @@ if (!gotLock) {
   app.quit();
 } else {
   app.on('second-instance', () => {
-    if (mainWindow) {
-      mainWindow.show();
-      mainWindow.focus();
-    }
+    showMainWindow();
   });
 
   app.whenReady().then(() => {
     cleanOldLogs();
     applyLoginItem();
     createWindow();
-    // 启动后 10 秒静默检查更新（走代理检测逻辑；仅检查，不自动下载）
-    if (app.isPackaged) {
-      setTimeout(async () => {
-        try { await checkForUpdatesWithProxy(); } catch { /* 静默失败 */ }
-      }, 10_000);
-    }
+    // 启动后 10 秒自动检查（仅检查，不自动下载）。能力检查在 helper 内，
+    // 因此开发模式/portable/未知 Linux 格式不会触碰 autoUpdater；失败会缓存
+    // error 状态或通过 available 通知反馈，不再完全静默。
+    setTimeout(async () => {
+      try {
+        const result = await checkAppUpdateOperation();
+        sendUpdateErrorIfNeeded(result);
+        if (result && result.updateSupported === false) log('跳过应用更新:', result.updateReason);
+      } catch (err) {
+        const message = err && err.message ? err.message : String(err);
+        sendUpdateEvent('update-status', { state: 'error', message });
+      }
+    }, 10_000);
     app.on('activate', () => {
-      if (BrowserWindow.getAllWindows().length === 0) createWindow();
-      else if (mainWindow) mainWindow.show();
+      showMainWindow();
     });
   });
 
-  app.on('before-quit', () => { app.isQuitting = true; });
+  app.on('before-quit', () => {
+    app.isQuitting = true;
+    stopGlobalDshUpdate();
+    destroyTray();
+  });
+
+  app.on('will-quit', () => {
+    stopGlobalDshUpdate();
+    destroyTray();
+  });
 
   app.on('window-all-closed', () => {
     if (process.platform !== 'darwin') app.quit();
   });
 
   app.on('quit', () => {
+    stopGlobalDshUpdate();
+    destroyTray();
     // 退出桌面壳时停止由它拉起的 DSH 服务（整进程组）
     killServer();
   });

@@ -1,7 +1,7 @@
 {
   "name": "dsh-desktop",
   "productName": "DS Harness",
-  "version": "1.2.0",
+  "version": "1.2.1",
   "description": "DS Harness 桌面版 — 将 DSH Web UI 封装为原生桌面应用（内嵌浏览器内核渲染，桌面级体验）",
   "author": {
     "name": "WXH",
@@ -11,9 +11,10 @@
   "main": "main.js",
   "scripts": {
     "start": "electron .",
+    "test": "node --test",
     "dist": "electron-builder",
     "dist:win": "electron-builder --win nsis portable",
-    "dist:mac": "electron-builder --mac dmg",
+    "dist:mac": "electron-builder --mac dmg zip --x64 --arm64",
     "dist:linux": "electron-builder --linux AppImage deb"
   },
   "devDependencies": {
@@ -38,6 +39,8 @@
       "loading.js",
       "settings.html",
       "settings.js",
+      "settings-preload.js",
+      "runtime-helpers.js",
       "assets/**/*"
     ],
     "extraResources": [
@@ -61,9 +64,10 @@
           ]
         }
       ],
-      "icon": "assets/icon.png"
+      "icon": "assets/icon.ico"
     },
     "nsis": {
+      "artifactName": "${name}-${version}-nsis-${arch}.${ext}",
       "oneClick": false,
       "allowToChangeInstallationDirectory": true,
       "createDesktopShortcut": true,
@@ -77,10 +81,24 @@
             "x64",
             "arm64"
           ]
+        },
+        {
+          "target": "zip",
+          "arch": [
+            "x64",
+            "arm64"
+          ]
         }
       ],
+      "artifactName": "${name}-${version}-mac-${arch}.${ext}",
       "category": "public.app-category.developer-tools",
-      "icon": "assets/icon.png"
+      "icon": "assets/icon.icns"
+    },
+    "dmg": {
+      "artifactName": "${name}-${version}-mac-dmg-${arch}.${ext}"
+    },
+    "portable": {
+      "artifactName": "${name}-${version}-portable-${arch}.${ext}"
     },
     "linux": {
       "target": [
@@ -88,7 +106,13 @@
         "deb"
       ],
       "category": "Development",
-      "icon": "assets/icon.png"
+      "icon": "assets/linux-icons"
+    },
+    "appImage": {
+      "artifactName": "${name}-${version}-linux-appimage-${arch}.${ext}"
+    },
+    "deb": {
+      "artifactName": "${name}-${version}-linux-deb-${arch}.${ext}"
     }
   },
   "dependencies": {

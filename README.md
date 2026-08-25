@@ -22,6 +22,7 @@ dsh-desktop/
 ├── main.js        # Electron 主进程（窗口、服务管理、托盘、菜单）
 ├── preload.js     # 预加载桥接（等待页 ↔ 主进程）
 ├── loading.html   # 启动等待页（服务未就绪时的过渡界面）
+├── runtime-helpers.js # 主进程与测试共用的纯状态/格式校验规则
 ├── config.json    # 核心配置（改这里即可适配你的部署）
 ├── assets/
 │   └── icon.png   # 应用图标（打包时自动生成各平台格式）
@@ -30,7 +31,7 @@ dsh-desktop/
 
 ## 快速开始（本地运行）
 
-要求：Node.js ≥ 18（[下载](https://nodejs.org/)），首次运行会自动通过 npx 下载 DSH。
+要求：Node.js ≥ 22.12.0（[下载](https://nodejs.org/)），首次运行会自动通过 npx 下载 DSH。
 
 ```bash
 npm install     # 安装 Electron 与打包工具
@@ -70,20 +71,21 @@ npm start       # 启动桌面壳
 
 ```bash
 npm run dist:win     # Windows：安装包(NSIS) + 便携版(portable)，输出到 release/
-npm run dist:mac     # macOS：dmg（x64 + arm64）
+npm run dist:mac     # macOS：dmg + zip（x64 + arm64；当前未签名构建不启用自动更新）
 npm run dist:linux   # Linux：AppImage + deb
 npm run dist         # 当前平台默认目标
 ```
 
 产物在 `release/` 目录，直接分发给用户：
 
-- **Windows**：`DS Harness Setup x.x.x.exe`（安装版）和 `DS Harness.exe`（免安装便携版）
-- **macOS**：`DS Harness-x.x.x.dmg`
-- **Linux**：`DS Harness-x.x.x.AppImage`
+- **Windows**：`dsh-desktop-x.x.x-nsis-x64.exe`（安装版）和 `dsh-desktop-x.x.x-portable-x64.exe`（免安装便携版）
+- **macOS DMG**：`dsh-desktop-x.x.x-mac-dmg-x64.dmg`（或对应 arm64 产物）
+- **macOS ZIP**：`dsh-desktop-x.x.x-mac-x64.zip`（或对应 arm64 产物）
+- **Linux**：electron-builder 生成的 `dsh-desktop-x.x.x-linux-*.AppImage/.deb`
 
 > 打包 Windows 安装包需在 Windows 上执行；macOS 包需在 Mac 上执行（平台限制，非本项目特有）。
-> 用户机器**不需要**安装 Node.js —— 壳启动时会通过 npx 自动获取 DSH（Windows 需有 Node.js；
-> 若目标用户无 Node 环境，可在服务器部署 DSH 并分发 `targetUrl` 指向远程地址的版本，则完全零依赖）。
+> 若使用本机自动启动 DSH，用户机器需要 Node.js ≥ 22.12.0（npx 会自动获取 DSH）；
+> 若目标用户无 Node 环境，可在服务器部署 DSH 并分发 `targetUrl` 指向远程地址的版本，则桌面壳本身无需 Node.js。
 
 ## 常见问题
 

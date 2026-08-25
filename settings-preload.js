@@ -1,0 +1,28 @@
+/**
+ * 设置窗口预加载脚本：仅暴露设置页所需的显式桥接 API。
+ * 每个 IPC handler 还会在主进程核对 settings.html 顶层 frame。
+ */
+const { contextBridge, ipcRenderer } = require('electron');
+
+contextBridge.exposeInMainWorld('dshBridge', {
+  // 设置
+  getSettings: () => ipcRenderer.invoke('settings:get'),
+  setSettings: (patch) => ipcRenderer.invoke('settings:set', patch),
+
+  // 全局 DSH 检测与更新
+  detectDsh: () => ipcRenderer.invoke('dsh:detect'),
+  startDshUpdate: () => ipcRenderer.invoke('dsh:update:start'),
+  onUpdateLog: (cb) => ipcRenderer.on('dsh-update-log', (_e, chunk) => cb(chunk)),
+  onUpdateDone: (cb) => ipcRenderer.on('dsh-update-done', (_e, result) => cb(result)),
+
+  // 应用更新
+  setUpdateWindow: () => ipcRenderer.invoke('app-update:set-window'),
+  checkAppUpdate: () => ipcRenderer.invoke('app-update:check'),
+  downloadAppUpdate: () => ipcRenderer.invoke('app-update:download'),
+  installAppUpdate: () => ipcRenderer.invoke('app-update:install'),
+  getAppVersion: () => ipcRenderer.invoke('app:get-version'),
+  onUpdateStatus: (cb) => ipcRenderer.on('update-status', (_e, status) => cb(status)),
+
+  // 代理探测；代理值的读写复用 settings:get/settings:set，避免重复别名
+  detectProxy: (force) => ipcRenderer.invoke('proxy:detect', force)
+});

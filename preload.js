@@ -1,29 +1,63 @@
 /**
- * 预加载脚本：向等待页暴露最小化的桥接 API（contextIsolation 开启）
+ * 主窗口预加载脚本：只向 loading.html 暴露连接等待所需 API。
+ * 设置窗口使用独立的 settings-preload.js；目标 DSH 页面即使看到了此桥也
+ * 会在主进程 IPC 授权层被拒绝。
  */
 const { contextBridge, ipcRenderer } = require('electron');
 
-contextBridge.exposeInMainWorld('dshBridge', {
-  retryConnect: () => ipcRenderer.invoke('retry-connect'),
-  openConfigFolder: () => ipcRenderer.invoke('open-config-folder'),
-  getTargetUrl: () => ipcRenderer.invoke('get-target-url'),
-  onStatus: (cb) => ipcRenderer.on('conn-status', (_e, status) => cb(status)),
-  // 设置界面
-  getSettings: () => ipcRenderer.invoke('settings:get'),
-  setSettings: (patch) => ipcRenderer.invoke('settings:set', patch),
-  detectDsh: () => ipcRenderer.invoke('dsh:detect'),
-  startDshUpdate: () => ipcRenderer.invoke('dsh:update:start'),
-  onUpdateLog: (cb) => ipcRenderer.on('dsh-update-log', (_e, chunk) => cb(chunk)),
-  onUpdateDone: (cb) => ipcRenderer.on('dsh-update-done', (_e, result) => cb(result)),
-  // 应用更新
-  setUpdateWindow: () => ipcRenderer.invoke('app-update:set-window'),
-  checkAppUpdate: () => ipcRenderer.invoke('app-update:check'),
-  downloadAppUpdate: () => ipcRenderer.invoke('app-update:download'),
-  installAppUpdate: () => ipcRenderer.invoke('app-update:install'),
-  getAppVersion: () => ipcRenderer.invoke('app:get-version'),
-  onUpdateStatus: (cb) => ipcRenderer.on('update-status', (_e, s) => cb(s)),
-  // 代理
-  getProxySetting: () => ipcRenderer.invoke('settings:get'),
-  setProxySetting: (patch) => ipcRenderer.invoke('settings:set', patch),
-  detectProxy: (force) => ipcRenderer.invoke('proxy:detect', force)
-});
+// Electron's sandboxed preload exposes a small `url` module in supported
+// versions.  Build the expected file URL from __dirname when available, and
+// fall back to the exact canonical URL injected by the main process.  The
+// fallback is only a source of the expected value; the document URL is still
+// compared as a complete href below.
+function getExpectedLoadingUrl() {
+  try {
+    const { pathToFileURL } = require('url');
+    if (typeof pathToFileURL === 'function' && typeof __dirname === 'string') {
+      const directory = __dirname.endsWith('/') || __dirname.endsWith('\\')
+        ? __dirname
+        : `${__dirname}/`;
+      return new URL('loading.html', pathToFileURL(directory)).href;
+    }
+  } catch { /* sandbox may not expose pathToFileURL */ }
+
+  try {
+    const argument = (typeof process !== 'undefined' && Array.isArray(process.argv))
+      ? process.argv.find((value) => value.startsWith('--dsh-loading-page-url='))
+      : '';
+    if (argument) return decodeURIComponent(argument.slice('--dsh-loading-page-url='.length));
+  } catch { /* malformed/missing fallback argument */ }
+  return '';
+}
+
+const EXPECTED_LOADING_URL = getExpectedLoadingUrl();
+
+function isExactLoadingDocument() {
+  if (!EXPECTED_LOADING_URL) return false;
+  try {
+    const expected = new URL(EXPECTED_LOADING_URL);
+    const actual = new URL(window.location.href);
+    return expected.protocol === 'file:'
+      && expected.host === ''
+      && expected.search === ''
+      && expected.hash === ''
+      && actual.href === expected.href
+      && actual.protocol === 'file:'
+      && actual.host === ''
+      && actual.search === ''
+      && actual.hash === '';
+  } catch {
+    return false;
+  }
+}
+
+// The sandbox preload is evaluated again for every document.  Expose the
+// small loading-page bridge only for the exact local loading document; the
+// main-process frame check remains the authoritative IPC boundary.
+if (isExactLoadingDocument()) {
+  contextBridge.exposeInMainWorld('dshBridge', {
+    retryConnect: () => ipcRenderer.invoke('retry-connect'),
+    openConfigFolder: () => ipcRenderer.invoke('open-config-folder'),
+    onStatus: (cb) => ipcRenderer.on('conn-status', (_e, status) => cb(status))
+  });
+}
