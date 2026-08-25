@@ -485,6 +485,31 @@ function parseCommandLine(value) {
   return args.length ? { ok: true, args } : { ok: false, args: [], message: '启动命令为空' };
 }
 
+function quoteWindowsArg(value) {
+  const text = String(value);
+  if (!/[\s"&|<>^]/.test(text)) return text;
+  return '"' + text.replace(/(\\*)"/g, '$1$1\\"').replace(/(\\+)$/g, '$1$1') + '"';
+}
+
+// Node cannot execute .cmd/.bat files with shell:false on Windows. Build one
+// verbatim cmd.exe invocation for those compatibility adapters, while leaving
+// direct executables on Node's normal Windows argument quoting path.
+function buildLauncherInvocation(launcher, args = [], {
+  platform = process.platform,
+  comSpec = 'cmd.exe'
+} = {}) {
+  const executable = String(launcher || '');
+  if (platform === 'win32' && /\.(?:cmd|bat)$/i.test(executable)) {
+    const command = [quoteWindowsArg(executable), ...args.map(quoteWindowsArg)].join(' ');
+    return {
+      file: comSpec || 'cmd.exe',
+      args: ['/d', '/s', '/c', '"' + command + '"'],
+      windowsVerbatimArguments: true
+    };
+  }
+  return { file: executable, args: [...args], windowsVerbatimArguments: false };
+}
+
 function buildNpxArgs(pinnedVersion, command = ['dsh', '--version'], { offline = true } = {}) {
   const version = String(pinnedVersion || '').trim();
   if (!/^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$/.test(version)) return [];
@@ -611,6 +636,8 @@ module.exports = {
   getPhaseElapsedMs,
   createConnectionStatus,
   formatChildFailure,
+  quoteWindowsArg,
+  buildLauncherInvocation,
   maskSensitiveText,
   buildProxyEnvironment
 };

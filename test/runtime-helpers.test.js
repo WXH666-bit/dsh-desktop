@@ -18,6 +18,7 @@ const {
   getPhaseElapsedMs,
   createConnectionStatus,
   validateSettingsPatch,
+  buildLauncherInvocation,
   parseWindowsProxyRegistry,
   parseWindowsProxyServer,
   determineUpdateCapability,
@@ -95,6 +96,30 @@ test('custom command recognition ignores only the shipped legacy npx default', (
     args: ['C:\\Program Files\\dsh.cmd', 'web']
   });
   assert.equal(parseCommandLine('dsh web & whoami').ok, false);
+});
+
+test('Windows launcher invocation quotes cmd scripts as one verbatim command', () => {
+  const script = buildLauncherInvocation(
+    'C:\\Program Files\\nodejs\\npx.cmd',
+    ['--yes', 'value with spaces'],
+    { platform: 'win32', comSpec: 'C:\\Windows\\System32\\cmd.exe' }
+  );
+  assert.deepEqual(script, {
+    file: 'C:\\Windows\\System32\\cmd.exe',
+    args: ['/d', '/s', '/c', '""C:\\Program Files\\nodejs\\npx.cmd" --yes "value with spaces""'],
+    windowsVerbatimArguments: true
+  });
+
+  const executable = buildLauncherInvocation(
+    'C:\\Program Files\\nodejs\\node.exe',
+    ['-e', 'process.stdout.write("ok")'],
+    { platform: 'win32', comSpec: 'C:\\Windows\\System32\\cmd.exe' }
+  );
+  assert.deepEqual(executable, {
+    file: 'C:\\Program Files\\nodejs\\node.exe',
+    args: ['-e', 'process.stdout.write("ok")'],
+    windowsVerbatimArguments: false
+  });
 });
 
 test('connection progress is phase-based and wait-ready never reaches fake 100', () => {

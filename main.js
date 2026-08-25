@@ -37,6 +37,7 @@ const {
   connectionPhaseProgress,
   getPhaseElapsedMs,
   formatChildFailure,
+  buildLauncherInvocation,
   maskSensitiveText,
   buildProxyEnvironment,
   validateSettingsPatch,
@@ -981,25 +982,11 @@ function trimTail(value, max = 2400) {
   return maskSensitiveText(String(value || '').slice(-max).trim());
 }
 
-function quoteWindowsArg(value) {
-  const text = String(value);
-  if (!/[\s"&|<>^]/.test(text)) return text;
-  return `"${text.replace(/(\\*)"/g, '$1$1\\"').replace(/(\\+)$/g, '$1$1')}"`;
-}
-
-// Node cannot execute .cmd/.bat files with shell:false on Windows. Use the
-// system command interpreter only as a compatibility adapter and quote every
-// controlled argument; user config is tokenized/rejected before it reaches
-// this path.
 function launcherInvocation(launcher, args = []) {
-  const executable = String(launcher || '');
-  if (process.platform === 'win32' && /\.(?:cmd|bat)$/i.test(executable)) {
-    return {
-      file: process.env.ComSpec || 'cmd.exe',
-      args: ['/d', '/s', '/c', [quoteWindowsArg(executable), ...args.map(quoteWindowsArg)].join(' ')]
-    };
-  }
-  return { file: executable, args: [...args] };
+  return buildLauncherInvocation(launcher, args, {
+    platform: process.platform,
+    comSpec: process.env.ComSpec || 'cmd.exe'
+  });
 }
 
 function findExecutableOnPath(command) {
@@ -1029,7 +1016,8 @@ function spawnObserved(launcher, args, options = {}) {
   const child = spawn(invocation.file, invocation.args, {
     ...options,
     shell: false,
-    windowsHide: true
+    windowsHide: true,
+    windowsVerbatimArguments: invocation.windowsVerbatimArguments
   });
   child.__dshStderr = '';
   child.__dshStdout = '';
