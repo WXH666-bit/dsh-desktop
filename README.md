@@ -39,9 +39,11 @@ npm install     # 安装 Electron 与打包工具
 npm start       # 启动桌面壳
 ```
 
-启动流程：等待页出现 → 探测目标、代理和可复用运行时 →（必要时）选择“安装到全局”或“下载到缓存”→ 固定版本启动 → 服务就绪 → 自动进入 DSH 界面。自动模式优先复用已记录的用户形式；无偏好时，有效 pinned npx manifest 优先于全局 dsh，否则使用全局 dsh。缓存 npx 版本会写入 userData manifest，后续使用 `@deepseek-ai/dsh@<version>`、`--offline` 与 `--prefer-offline`，不会每次请求 latest。
+启动流程：等待页出现 → 探测目标、代理和可复用运行时 →（必要时）选择“安装到全局”或“下载到缓存”→ 固定版本启动 → 服务就绪 → 自动进入 DSH 界面。自动模式按已记录偏好和本次实际探测形式运行；无偏好时，有效 pinned npx manifest 优先于全局 dsh，否则使用全局 dsh。首次选择 npx 或更新 npx 时先用 `@deepseek-ai/dsh@latest` 与 `--prefer-online` 获取候选版本，再用精确 `@deepseek-ai/dsh@<version>`、`--offline` 验证后写入 userData manifest；正常启动始终使用固定版本离线运行。设置页的“更新 DSH”入口会按本次实际形式更新全局 dsh 或 npx 缓存，npx 更新完成后需重启应用生效。
 
 > 全局安装会执行 `npm install -g @deepseek-ai/dsh`，可能需要权限并影响系统其他调用；缓存选项不安装全局命令。若 DSH 在就绪前退出，等待页会显示退出码、stderr 尾部和文件路径（包括 `~/.dsh` 配置错误），而不是无提示轮询至 600 秒。
+
+设置页的“无代理时的 npm 镜像”默认是 `https://registry.npmmirror.com`，只影响 DSH 的 npm/npx 下载；检测到或继承代理时保留代理，不由应用覆盖 registry。代理探测失败且无法确认直连时沿用环境/默认网络，不会擅自注入镜像。
 
 ## 配置说明（config.json）
 
@@ -59,6 +61,8 @@ npm start       # 启动桌面壳
 | `userAgent` | `"auto"` | `"auto"` 隐藏 Electron 标识；空字符串用默认；或填自定义 UA |
 | `closeToTray` | `false` | （旧字段）默认关闭行为；现在可在托盘右键「设置」中切换，用户选择保存在 userData/settings.json |
 | `allowDevtools` | `true` | 是否允许 F12 开发者工具，对外分发建议 `false` |
+
+用户设置（保存在 userData/settings.json）还包括启动方式、更新代理，以及 `npmRegistry`（无代理直连时使用的 npm 镜像；仅影响 DSH 的 npm/npx 下载）。
 
 配置文件位置：
 

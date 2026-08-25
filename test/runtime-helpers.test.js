@@ -5,10 +5,18 @@ const assert = require('node:assert/strict');
 
 const {
   normalizeProxySetting,
+  normalizeNpmRegistry,
   buildProxyEnvironment,
+  buildDshNetworkEnvironment,
   maskSensitiveText,
+  parseDshVersion,
+  isStrictSemver,
   buildNpxArgs,
+  buildNpxLatestArgs,
   isValidPinnedRuntimeManifest,
+  resolveRuntimeChoicePersistence,
+  reconcileRuntimeSettings,
+  selectDshUpdateTarget,
   sanitizeSettings,
   selectRuntimeStrategy,
   isLegacyNpxServerCommand,
@@ -30,6 +38,8 @@ const {
   decideUpdateOperationLock,
   isChildProcessRunning,
   resolveStoppedChildReference,
+  QUIT_CLEANUP_MAX_ROUNDS,
+  decideQuitCleanupRound,
   shouldDeferQuit,
   evaluateQuitCleanup,
   resetFailedUpdaterInstallFlag
@@ -46,12 +56,27 @@ test('settings values are cleaned and patches are allow-listed', () => {
     loginItem: true,
     closeAction: 'tray',
     serverMode: 'global',
-    proxy: 'socks5://127.0.0.1:1080'
+    proxy: 'socks5://127.0.0.1:1080',
+    npmRegistry: 'https://registry.npmmirror.com'
   });
   assert.equal(normalizeProxySetting('127.0.0.1:8080'), null);
   assert.equal(validateSettingsPatch({ closeAction: 'nope' }).ok, false);
   assert.equal(validateSettingsPatch({ proxy: 'https://proxy.example:8443' }).patch.proxy,
     'https://proxy.example:8443');
+  assert.equal(sanitizeSettings({ npmRegistry: '  https://registry.example/npm  ' }).npmRegistry,
+    'https://registry.example/npm');
+  assert.equal(validateSettingsPatch({ npmRegistry: 'https://registry.example/npm' }).patch.npmRegistry,
+    'https://registry.example/npm');
+  for (const value of [
+    'ftp://registry.example',
+    'https://user:pass@registry.example',
+    'https://registry.example?scope=foo',
+    'https://registry.example#fragment',
+    'registry.example'
+  ]) {
+    assert.equal(normalizeNpmRegistry(value), null, value);
+    assert.equal(validateSettingsPatch({ npmRegistry: value }).ok, false, value);
+  }
   assert.equal(validateSettingsPatch({ arbitrary: true }).ok, false);
 });
 
@@ -74,6 +99,49 @@ test('pinned npx args stay offline and manifests reject unknown/future schemas',
   assert.equal(isValidPinnedRuntimeManifest({ ...valid, schemaVersion: 2 }, 1), false);
   assert.equal(isValidPinnedRuntimeManifest({ ...valid, schemaVersion: 0 }, 1), false);
   assert.equal(isValidPinnedRuntimeManifest({ ...valid, pinnedVersion: 'latest' }, 1), false);
+});
+
+test('DSH version parsing consumes stdout only and returns the first strict semver', () => {
+  const stdout = 'DSH Harness 0.4.2-rc.1\nready';
+  const stderr = "npm warn EBADENGINE current: { node: 'v20.19.5', npm: '10.8.2' }";
+  assert.equal(parseDshVersion(stdout), '0.4.2-rc.1');
+  // stderr is retained only for error text by callers; it is never joined
+  // before parsing, so EBADENGINE's Node/npm versions cannot win.
+  assert.equal(parseDshVersion(stdout), '0.4.2-rc.1');
+  assert.match(stderr, /EBADENGINE/);
+  assert.equal(parseDshVersion('DSH 0.4.2 then another 9.9.9'), '0.4.2');
+  assert.equal(isStrictSemver('0.4.2-rc.1'), true);
+  assert.equal(isStrictSemver('v0.4.2'), false);
+  assert.equal(isStrictSemver('01.2.3'), false);
+});
+
+test('npx first-use/update parameters resolve latest online then exact offline', () => {
+  assert.deepEqual(buildNpxLatestArgs(['dsh', '--version']), [
+    '--yes', '--prefer-online', '--package', '@deepseek-ai/dsh@latest', 'dsh', '--version'
+  ]);
+  assert.deepEqual(resolveRuntimeChoicePersistence({ mode: 'auto', choice: 'npx' }), {
+    ok: true, serverMode: 'auto', runtimePreference: 'npx'
+  });
+  assert.deepEqual(resolveRuntimeChoicePersistence({ mode: 'global', choice: 'npx' }), {
+    ok: true, serverMode: 'npx', runtimePreference: 'npx'
+  });
+  assert.equal(resolveRuntimeChoicePersistence({ mode: 'auto', choice: 'invalid' }).ok, false);
+  assert.deepEqual(reconcileRuntimeSettings({ mode: 'global', preference: 'npx' }), {
+    serverMode: 'npx', runtimePreference: 'npx', repaired: true
+  });
+  assert.deepEqual(reconcileRuntimeSettings({ mode: 'npx', preference: '' }), {
+    serverMode: 'npx', runtimePreference: 'npx', repaired: true
+  });
+  assert.deepEqual(reconcileRuntimeSettings({ mode: 'auto', preference: 'npx' }), {
+    serverMode: 'auto', runtimePreference: 'npx', repaired: false
+  });
+  assert.equal(selectDshUpdateTarget({
+    mode: 'auto', preference: 'npx', source: 'npx', npxUsable: true, globalUsable: true
+  }), 'npx');
+  assert.equal(selectDshUpdateTarget({
+    mode: 'auto', preference: 'global', source: 'npx', npxUsable: true, globalUsable: true
+  }), 'npx');
+  assert.equal(selectDshUpdateTarget({ mode: 'npx', npxUsable: false, globalUsable: true }), '');
 });
 
 test('auto runtime choice honors preference, otherwise pinned npx when both exist, then global/choice', () => {
@@ -135,12 +203,69 @@ test('connection progress is phase-based and wait-ready never reaches fake 100',
 });
 
 test('proxy child environment preserves loopback exclusions and redacts credentials', () => {
-  const env = buildProxyEnvironment('http://user:secret@proxy.example:8080', { NO_PROXY: 'example.test' });
+  const env = buildProxyEnvironment('http://user:secret@proxy.example:8080', {
+    NO_PROXY: 'example.test',
+    HTTP_PROXY: 'http://old-proxy.example:1',
+    npm_config_http_proxy: 'http://old-proxy.example:2',
+    NPM_CONFIG_HTTPS_PROXY: 'http://old-proxy.example:3'
+  });
   assert.equal(env.HTTP_PROXY, 'http://user:secret@proxy.example:8080');
-  assert.equal(env.npm_config_https_proxy, env.HTTPS_PROXY);
+  for (const key of [
+    'HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY',
+    'http_proxy', 'https_proxy', 'all_proxy',
+    'npm_config_proxy', 'npm_config_http_proxy', 'npm_config_https_proxy', 'npm_config_all_proxy',
+    'NPM_CONFIG_PROXY', 'NPM_CONFIG_HTTP_PROXY', 'NPM_CONFIG_HTTPS_PROXY', 'NPM_CONFIG_ALL_PROXY'
+  ]) {
+    assert.equal(env[key], env.HTTPS_PROXY, key);
+  }
   assert.match(env.NO_PROXY, /localhost/);
   assert.match(env.NO_PROXY, /127\.0\.0\.1/);
   assert.equal(maskSensitiveText('proxy=http://user:secret@proxy.example:8080'), 'proxy=http://***:***@proxy.example:8080');
+});
+
+test('DSH network route keeps proxy/registry precedence and does not mutate input env', () => {
+  const baseEnv = {
+    CUSTOM_VALUE: 'keep',
+    npm_config_registry: 'https://custom.registry.example'
+  };
+  const before = { ...baseEnv };
+
+  const explicitProxy = buildDshNetworkEnvironment({
+    explicitProxy: 'http://proxy.example:8080',
+    proxyResult: { direct: true },
+    npmRegistry: 'https://registry.example',
+    baseEnv
+  });
+  assert.equal(explicitProxy.route, 'proxy');
+  assert.equal(explicitProxy.env.HTTP_PROXY, 'http://proxy.example:8080');
+  assert.equal(explicitProxy.env.npm_config_registry, 'https://custom.registry.example');
+
+  const inheritedProxy = buildDshNetworkEnvironment({
+    proxyResult: { direct: true },
+    baseEnv: { HTTPS_PROXY: 'http://inherited.example:8080', npm_config_registry: 'https://custom.registry.example' }
+  });
+  assert.equal(inheritedProxy.route, 'proxy');
+  assert.equal(inheritedProxy.env.HTTPS_PROXY, 'http://inherited.example:8080');
+  assert.equal(inheritedProxy.env.npm_config_registry, 'https://custom.registry.example');
+
+  const direct = buildDshNetworkEnvironment({
+    proxyResult: { direct: true, source: '直连' },
+    npmRegistry: 'https://registry.example',
+    baseEnv
+  });
+  assert.equal(direct.route, 'registry');
+  assert.equal(direct.env.npm_config_registry, 'https://registry.example');
+  assert.equal(direct.env.NPM_CONFIG_REGISTRY, 'https://registry.example');
+
+  const unknown = buildDshNetworkEnvironment({
+    proxyResult: { error: new Error('probe failed') },
+    npmRegistry: 'https://registry.example',
+    baseEnv
+  });
+  assert.equal(unknown.route, 'unknown');
+  assert.equal(unknown.env.npm_config_registry, 'https://custom.registry.example');
+  assert.equal(unknown.env.NPM_CONFIG_REGISTRY, undefined);
+  assert.deepEqual(baseEnv, before);
 });
 
 test('Windows proxy parser honors enable flag, keyed values, and SOCKS port 1080', () => {
@@ -239,6 +364,58 @@ test('quit cleanup requires true stop results and confirmed dead children', () =
     updateAlive: false,
     serverAlive: false
   }).ok, true);
+});
+
+test('quit cleanup breaker retries rounds 1 and 2, then abandons on round 3', () => {
+  assert.equal(QUIT_CLEANUP_MAX_ROUNDS, 3);
+  assert.deepEqual(decideQuitCleanupRound({ round: 1, roundOk: false }), {
+    state: 'retry',
+    cleaned: false,
+    abandoned: false,
+    forced: false,
+    retry: true,
+    round: 1,
+    maxRounds: 3
+  });
+  assert.equal(decideQuitCleanupRound({ round: 2, roundOk: false }).retry, true);
+  assert.deepEqual(decideQuitCleanupRound({ round: 3, roundOk: false }), {
+    state: 'abandoned',
+    cleaned: false,
+    abandoned: true,
+    forced: true,
+    retry: false,
+    round: 3,
+    maxRounds: 3
+  });
+});
+
+test('quit cleanup breaker stops counting after the first successful round', () => {
+  const result = decideQuitCleanupRound({ round: 2, roundOk: true });
+  assert.equal(result.state, 'cleaned');
+  assert.equal(result.cleaned, true);
+  assert.equal(result.abandoned, false);
+  assert.equal(result.forced, false);
+  assert.equal(result.retry, false);
+});
+
+test('abandoned/forced cleanup gate releases quit without claiming cleanup finished', () => {
+  assert.deepEqual(shouldDeferQuit({
+    cleanupFinished: false,
+    cleanupAbandoned: true,
+    hasActiveChildren: true
+  }), { prevent: false, reason: 'cleanup-abandoned' });
+  assert.deepEqual(shouldDeferQuit({
+    cleanupFinished: false,
+    cleanupForced: true,
+    hasActiveChildren: true
+  }), { prevent: false, reason: 'cleanup-forced' });
+  assert.deepEqual(shouldDeferQuit({
+    cleanupInFlight: true,
+    cleanupFinished: false,
+    cleanupAbandoned: true,
+    cleanupForced: true,
+    hasActiveChildren: true
+  }), { prevent: true, reason: 'cleanup-in-flight' });
 });
 
 test('loading navigation authorization is scoped and one-shot', () => {

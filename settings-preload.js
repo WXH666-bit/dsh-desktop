@@ -9,7 +9,7 @@ contextBridge.exposeInMainWorld('dshBridge', {
   getSettings: () => ipcRenderer.invoke('settings:get'),
   setSettings: (patch) => ipcRenderer.invoke('settings:set', patch),
 
-  // 全局 DSH 检测与更新
+  // DSH 运行时检测与更新（返回 target/source；更新目标由主进程按实际形式选择）
   detectDsh: () => ipcRenderer.invoke('dsh:detect'),
   startDshUpdate: () => ipcRenderer.invoke('dsh:update:start'),
   onUpdateLog: (cb) => ipcRenderer.on('dsh-update-log', (_e, chunk) => cb(chunk)),

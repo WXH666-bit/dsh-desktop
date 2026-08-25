@@ -8,11 +8,13 @@ const DEFAULT_SETTINGS = Object.freeze({
   loginItem: false,
   closeAction: 'exit',
   serverMode: 'auto',
-  proxy: ''
+  proxy: '',
+  npmRegistry: 'https://registry.npmmirror.com'
 });
 
-const SETTINGS_KEYS = new Set(['loginItem', 'closeAction', 'serverMode', 'proxy']);
+const SETTINGS_KEYS = new Set(['loginItem', 'closeAction', 'serverMode', 'proxy', 'npmRegistry']);
 const PROXY_PROTOCOLS = new Set(['http:', 'https:', 'socks4:', 'socks5:']);
+const NPM_REGISTRY_DEFAULT = 'https://registry.npmmirror.com';
 
 function normalizeProxySetting(value) {
   if (typeof value !== 'string') return null;
@@ -26,6 +28,26 @@ function normalizeProxySetting(value) {
     return null;
   }
   return proxy;
+}
+
+// npm registry is intentionally narrower than the proxy setting.  npm only
+// needs an HTTP(S) registry endpoint here; credentials, query strings and
+// fragments must never be accepted from the settings page or persisted to
+// disk.  Keep the original trimmed spelling (rather than URL#toString()) so
+// a user supplied path and trailing slash are not unexpectedly rewritten.
+function normalizeNpmRegistry(value) {
+  if (typeof value !== 'string') return null;
+  const registry = value.trim();
+  if (!registry) return '';
+  if (/[?#]/.test(registry)) return null;
+  try {
+    const parsed = new URL(registry);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
+    if (!parsed.hostname || parsed.username || parsed.password) return null;
+  } catch {
+    return null;
+  }
+  return registry;
 }
 
 function maskSensitiveText(value) {
@@ -45,7 +67,13 @@ function buildProxyEnvironment(proxyUrl, baseEnv = {}) {
   env.https_proxy = safeProxy;
   env.all_proxy = safeProxy;
   env.npm_config_proxy = safeProxy;
+  env.npm_config_http_proxy = safeProxy;
   env.npm_config_https_proxy = safeProxy;
+  env.npm_config_all_proxy = safeProxy;
+  env.NPM_CONFIG_PROXY = safeProxy;
+  env.NPM_CONFIG_HTTP_PROXY = safeProxy;
+  env.NPM_CONFIG_HTTPS_PROXY = safeProxy;
+  env.NPM_CONFIG_ALL_PROXY = safeProxy;
   const noProxy = String(env.NO_PROXY || env.no_proxy || '').split(',').map((part) => part.trim()).filter(Boolean);
   for (const host of ['localhost', '127.0.0.1', '::1']) {
     if (!noProxy.includes(host)) noProxy.push(host);
@@ -59,12 +87,181 @@ function buildProxyEnvironment(proxyUrl, baseEnv = {}) {
   return env;
 }
 
+// Environment keys npm and Node commonly use for a proxy.  The lookup is
+// deliberately explicit instead of normalising all environment keys: callers
+// must receive the user's environment unchanged on proxy/unknown routes.
+const INHERITED_PROXY_ENV_KEYS = Object.freeze([
+  'HTTPS_PROXY', 'https_proxy',
+  'HTTP_PROXY', 'http_proxy',
+  'ALL_PROXY', 'all_proxy',
+  'npm_config_proxy', 'NPM_CONFIG_PROXY',
+  'npm_config_https_proxy', 'NPM_CONFIG_HTTPS_PROXY',
+  'npm_config_http_proxy', 'NPM_CONFIG_HTTP_PROXY',
+  'npm_config_all_proxy', 'NPM_CONFIG_ALL_PROXY'
+]);
+
+function findInheritedProxy(baseEnv = {}) {
+  if (!baseEnv || typeof baseEnv !== 'object') return null;
+  for (const key of INHERITED_PROXY_ENV_KEYS) {
+    const value = String(baseEnv[key] || '').trim();
+    if (value) return { key, value };
+  }
+  return null;
+}
+
+function resolveDshNetworkOptions(options = {}, maybeBaseEnv, maybeNpmRegistry) {
+  // The object form is used by the app and tests.  Accepting the old-looking
+  // positional shape keeps this helper convenient for small integrations and
+  // does not alter the object API.
+  if (typeof options === 'string') {
+    return {
+      proxyResult: options ? { proxy: options, source: '显式代理' } : null,
+      baseEnv: maybeBaseEnv && typeof maybeBaseEnv === 'object' ? maybeBaseEnv : {},
+      npmRegistry: maybeNpmRegistry
+    };
+  }
+  if (!options || typeof options !== 'object' || Array.isArray(options)) return {};
+  return options;
+}
+
+// Build the environment passed to every DSH/npm/npx child and report why the
+// route was selected.  This is pure: neither `baseEnv` nor process.env is ever
+// changed.  `route` is one of:
+//   proxy   — explicit/detected/inherited proxy wins; keep registry untouched
+//   registry — direct connectivity was explicitly confirmed; use app mirror
+//   unknown — detection failed/was not confirmed; inherit the environment
+//
+// A result from ensureProxy may use `direct: true`, `confirmedDirect: true`,
+// or `route: 'direct'`/`'registry'`; these spellings make the boundary robust
+// to older callers while keeping the decision itself in this pure function.
+function buildDshNetworkEnvironment(options = {}, maybeBaseEnv, maybeNpmRegistry) {
+  const resolved = resolveDshNetworkOptions(options, maybeBaseEnv, maybeNpmRegistry);
+  const baseEnvCandidate = resolved.baseEnv || resolved.env;
+  const baseEnv = baseEnvCandidate && typeof baseEnvCandidate === 'object'
+    ? baseEnvCandidate
+    : {};
+  const env = { ...baseEnv };
+  const proxyResultValue = resolved.proxyResult !== undefined
+    ? resolved.proxyResult
+    : (resolved.detectedProxyResult !== undefined
+      ? resolved.detectedProxyResult
+      : (resolved.proxy && typeof resolved.proxy === 'object' ? resolved.proxy : null));
+  const proxyResult = proxyResultValue && typeof proxyResultValue === 'object'
+    ? proxyResultValue
+    : (typeof proxyResultValue === 'string' ? { proxy: proxyResultValue } : {});
+  const explicitValue = resolved.explicitProxy || resolved.manualProxy || resolved.configuredProxy
+    || (typeof resolved.proxy === 'string' ? resolved.proxy : '') || '';
+  const explicitProxy = normalizeProxySetting(String(explicitValue || '').trim());
+  const detectedProxy = normalizeProxySetting(String(proxyResult.proxy || resolved.detectedProxy || resolved.proxyUrl || '').trim());
+  const selectedProxy = explicitProxy || detectedProxy || '';
+  const inherited = findInheritedProxy(baseEnv);
+  const registryValue = normalizeNpmRegistry(resolved.npmRegistry || resolved.registry);
+  const npmRegistry = registryValue || NPM_REGISTRY_DEFAULT;
+
+  if (selectedProxy) {
+    return {
+      env: buildProxyEnvironment(selectedProxy, baseEnv),
+      route: 'proxy',
+      source: explicitProxy ? '显式代理' : (proxyResult.source || proxyResult.mode || '探测代理'),
+      proxy: selectedProxy,
+      registry: '',
+      registryApplied: false,
+      inheritedProxy: inherited ? inherited.key : ''
+    };
+  }
+
+  // An inherited proxy is authoritative even when its connectivity probe
+  // failed.  The child must not silently switch to the mirror in that case.
+  if (inherited) {
+    return {
+      env,
+      route: 'proxy',
+      source: '继承环境代理',
+      proxy: inherited.value,
+      registry: '',
+      registryApplied: false,
+      inheritedProxy: inherited.key
+    };
+  }
+
+  // A caller may already have classified the route as proxy while omitting a
+  // URL (for example, an OS proxy that npm should discover itself).  Honor
+  // that classification and still avoid touching registry settings.
+  if (proxyResult.route === 'proxy' || resolved.route === 'proxy') {
+    return {
+      env,
+      route: 'proxy',
+      source: proxyResult.source || resolved.source || '代理',
+      proxy: '',
+      registry: '',
+      registryApplied: false,
+      inheritedProxy: ''
+    };
+  }
+
+  const direct = proxyResult.direct === true
+    || proxyResult.confirmedDirect === true
+    || proxyResult.route === 'direct'
+    || proxyResult.route === 'registry'
+    || proxyResult.mode === 'direct'
+    || resolved.direct === true
+    || resolved.confirmedDirect === true
+    || resolved.route === 'direct'
+    || resolved.route === 'registry';
+  if (direct) {
+    env.npm_config_registry = npmRegistry;
+    env.NPM_CONFIG_REGISTRY = npmRegistry;
+    return {
+      env,
+      route: 'registry',
+      source: proxyResult.source || '已确认直连',
+      proxy: '',
+      registry: npmRegistry,
+      registryApplied: true,
+      inheritedProxy: ''
+    };
+  }
+
+  return {
+    env,
+    route: 'unknown',
+    source: proxyResult.source || resolved.source || (proxyResult.error || resolved.error ? '代理检测失败' : '沿用环境/默认网络'),
+    proxy: '',
+    registry: '',
+    registryApplied: false,
+    inheritedProxy: ''
+  };
+}
+
 // `npx` was the pre-1.3 setting value.  Keep accepting it at the boundary,
 // but never let it reach the runtime selector: auto owns the safe fallback
 // chain now (cached pinned npx -> global -> explicit user choice).
 function normalizeServerMode(value, fallback = 'auto') {
   if (value === 'auto' || value === 'global' || value === 'npx') return value;
   return fallback;
+}
+
+// DSH's --version output is intentionally parsed separately from stderr.
+// npm may print Node/npm versions in an EBADENGINE warning on stderr; those
+// values must never become the runtime version.  Keep the token grammar close
+// to semver 2.0 so manifest and candidate validation use the same rule.
+const STRICT_SEMVER_TOKEN = /(?:^|[^0-9A-Za-z.-])((?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)(?:-(?:0|[1-9]\d*|[0-9A-Za-z-]*[A-Za-z-][0-9A-Za-z-]*)(?:\.(?:0|[1-9]\d*|[0-9A-Za-z-]*[A-Za-z-][0-9A-Za-z-]*))*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?)(?![0-9A-Za-z.-])/g;
+
+function isStrictSemver(value) {
+  const text = String(value || '');
+  if (!text) return false;
+  STRICT_SEMVER_TOKEN.lastIndex = 0;
+  const match = text.match(STRICT_SEMVER_TOKEN);
+  return !!match && match.length === 1 && match[0] === text;
+}
+
+// Accept stdout only and return the first strict semver token.  Callers should
+// pass stderr only to formatChildFailure when reporting a failed child.
+function parseDshVersion(stdout) {
+  const text = String(stdout || '');
+  STRICT_SEMVER_TOKEN.lastIndex = 0;
+  const match = STRICT_SEMVER_TOKEN.exec(text);
+  return match ? match[1] : '';
 }
 
 function sanitizeSettings(raw, defaults = DEFAULT_SETTINGS) {
@@ -80,6 +277,9 @@ function sanitizeSettings(raw, defaults = DEFAULT_SETTINGS) {
   else sanitized.serverMode = normalizeServerMode(raw.serverMode, sanitized.serverMode);
   const proxy = normalizeProxySetting(raw.proxy);
   if (proxy !== null) sanitized.proxy = proxy;
+  const npmRegistry = normalizeNpmRegistry(raw.npmRegistry);
+  if (npmRegistry !== null) sanitized.npmRegistry = npmRegistry || defaults.npmRegistry || NPM_REGISTRY_DEFAULT;
+  else if (!normalizeNpmRegistry(sanitized.npmRegistry)) sanitized.npmRegistry = defaults.npmRegistry || NPM_REGISTRY_DEFAULT;
   return sanitized;
 }
 
@@ -111,6 +311,12 @@ function validateSettingsPatch(patch) {
       const proxy = normalizeProxySetting(value);
       if (proxy === null) return { ok: false, message: 'proxy 必须为空或 http/https/socks4/socks5 URL' };
       normalized.proxy = proxy;
+    } else if (key === 'npmRegistry') {
+      const npmRegistry = normalizeNpmRegistry(value);
+      if (npmRegistry === null) {
+        return { ok: false, message: 'npmRegistry 必须是无凭据、无查询/片段的 http/https URL' };
+      }
+      normalized.npmRegistry = npmRegistry || NPM_REGISTRY_DEFAULT;
     }
   }
   return { ok: true, patch: normalized };
@@ -374,9 +580,58 @@ function resolveStoppedChildReference(current, target, stopped, childExited) {
   return stopped === true || childExited === true ? null : current;
 }
 
-function shouldDeferQuit({ cleanupInFlight = false, cleanupFinished = false, hasActiveChildren = false } = {}) {
+const QUIT_CLEANUP_MAX_ROUNDS = 3;
+
+// Keep the retry/abort decision independent from Electron lifecycle state so
+// the main process can run a bounded cleanup loop without treating a forced
+// quit as a confirmed cleanup. `round` is one-based and represents the round
+// that just completed.
+function decideQuitCleanupRound({
+  round = 1,
+  maxRounds = QUIT_CLEANUP_MAX_ROUNDS,
+  roundOk = false
+} = {}) {
+  const currentRound = Math.max(1, Math.trunc(Number(round) || 1));
+  const limit = Math.max(1, Math.trunc(Number(maxRounds) || QUIT_CLEANUP_MAX_ROUNDS));
+  if (roundOk === true) {
+    return {
+      state: 'cleaned',
+      cleaned: true,
+      abandoned: false,
+      forced: false,
+      retry: false,
+      round: currentRound,
+      maxRounds: limit
+    };
+  }
+  const abandoned = currentRound >= limit;
+  return {
+    state: abandoned ? 'abandoned' : 'retry',
+    cleaned: false,
+    abandoned,
+    forced: abandoned,
+    retry: !abandoned,
+    round: currentRound,
+    maxRounds: limit
+  };
+}
+
+function shouldDeferQuit({
+  cleanupInFlight = false,
+  cleanupFinished = false,
+  cleanupAbandoned = false,
+  cleanupForced = false,
+  hasActiveChildren = false
+} = {}) {
   if (cleanupInFlight && !cleanupFinished) return { prevent: true, reason: 'cleanup-in-flight' };
-  if (!cleanupFinished && hasActiveChildren) return { prevent: true, reason: 'cleanup-needed' };
+  // An abandoned/forced result is deliberately distinct from `finished`:
+  // active children may remain, but the bounded breaker has decided to let
+  // Electron quit. The caller can still report the state to the user.
+  if (!cleanupFinished && !cleanupAbandoned && !cleanupForced && hasActiveChildren) {
+    return { prevent: true, reason: 'cleanup-needed' };
+  }
+  if (!cleanupFinished && cleanupForced) return { prevent: false, reason: 'cleanup-forced' };
+  if (!cleanupFinished && cleanupAbandoned) return { prevent: false, reason: 'cleanup-abandoned' };
   return { prevent: false, reason: '' };
 }
 
@@ -512,8 +767,12 @@ function buildLauncherInvocation(launcher, args = [], {
 
 function buildNpxArgs(pinnedVersion, command = ['dsh', '--version'], { offline = true } = {}) {
   const version = String(pinnedVersion || '').trim();
-  if (!/^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$/.test(version)) return [];
+  if (!isStrictSemver(version)) return [];
   return ['--yes', offline ? '--offline' : '--prefer-offline', '--package', `@deepseek-ai/dsh@${version}`, ...command];
+}
+
+function buildNpxLatestArgs(command = ['dsh', '--version']) {
+  return ['--yes', '--prefer-online', '--package', '@deepseek-ai/dsh@latest', ...command];
 }
 
 function isValidPinnedRuntimeManifest(manifest, schemaVersion = 1) {
@@ -523,7 +782,45 @@ function isValidPinnedRuntimeManifest(manifest, schemaVersion = 1) {
     && manifest.schemaVersion === schemaVersion
     && manifest.package === '@deepseek-ai/dsh'
     && typeof manifest.pinnedVersion === 'string'
-    && /^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$/.test(manifest.pinnedVersion);
+    && isStrictSemver(manifest.pinnedVersion);
+}
+
+// A chooser result is one persisted state transition.  In auto mode the
+// visible mode remains auto while the preference records the actual form;
+// when an explicit mode was waiting for a missing runtime, the selected
+// alternative becomes the explicit mode as well.
+function resolveRuntimeChoicePersistence({ mode = 'auto', choice = '' } = {}) {
+  const normalizedMode = normalizeServerMode(mode);
+  if (choice !== 'global' && choice !== 'npx') {
+    return { ok: false, message: '运行时选择无效' };
+  }
+  return {
+    ok: true,
+    serverMode: normalizedMode === 'auto' ? 'auto' : choice,
+    runtimePreference: choice
+  };
+}
+
+// Older builds could persist an explicit mode and the opposite preference
+// while handling the chooser.  The preference is the evidence of the actual
+// selected form, so repair the pair to it before startup/UI code observes it.
+// This also fills the preference for an explicit mode that predates the field.
+function reconcileRuntimeSettings({ mode = 'auto', preference = '' } = {}) {
+  const normalizedMode = normalizeServerMode(mode);
+  const normalizedPreference = preference === 'global' || preference === 'npx' ? preference : '';
+  if (normalizedMode === 'auto') {
+    return {
+      serverMode: 'auto',
+      runtimePreference: normalizedPreference,
+      repaired: false
+    };
+  }
+  const resolved = normalizedPreference || normalizedMode;
+  return {
+    serverMode: resolved,
+    runtimePreference: resolved,
+    repaired: normalizedPreference !== resolved || normalizedMode !== resolved
+  };
 }
 
 function selectRuntimeStrategy({
@@ -546,6 +843,33 @@ function selectRuntimeStrategy({
   if (!preference && npxUsable) return { kind: 'npx' };
   if (!preference && globalUsable) return { kind: 'global' };
   return { kind: 'choose-runtime', reason: 'no-runtime' };
+}
+
+// Resolve the single DSH update target from the actual detected source first,
+// then the persisted preference/mode.  Availability is required so callers
+// cannot start an update for a missing runtime merely because it is preferred.
+function selectDshUpdateTarget({
+  mode = 'auto',
+  preference = '',
+  source = '',
+  npxUsable = false,
+  globalUsable = false
+} = {}) {
+  const normalizedMode = normalizeServerMode(mode);
+  // An auto-mode custom command is outside the managed global/npx update
+  // paths. Never fall back to a preferred managed runtime in this case.
+  if (source === 'custom' || normalizedMode === 'custom') return '';
+  if (normalizedMode === 'global') return globalUsable ? 'global' : '';
+  if (normalizedMode === 'npx') return npxUsable ? 'npx' : '';
+  if (source === 'global' && globalUsable) return 'global';
+  if (source === 'npx' && npxUsable) return 'npx';
+  const selection = selectRuntimeStrategy({
+    mode: 'auto',
+    preference,
+    npxUsable,
+    globalUsable
+  });
+  return selection.kind === 'global' || selection.kind === 'npx' ? selection.kind : '';
 }
 
 function connectionPhaseProgress(phase, elapsedMs = 0, timeoutMs = 0) {
@@ -602,10 +926,14 @@ function formatChildFailure({ code = null, signal = '', stderr = '', error = '' 
 
 module.exports = {
   DEFAULT_SETTINGS,
+  NPM_REGISTRY_DEFAULT,
   SETTINGS_KEYS,
   PROXY_PROTOCOLS,
   normalizeProxySetting,
+  normalizeNpmRegistry,
   normalizeServerMode,
+  isStrictSemver,
+  parseDshVersion,
   sanitizeSettings,
   validateSettingsPatch,
   parseRegistryValue,
@@ -622,6 +950,8 @@ module.exports = {
   decideUpdateOperationLock,
   isChildProcessRunning,
   resolveStoppedChildReference,
+  QUIT_CLEANUP_MAX_ROUNDS,
+  decideQuitCleanupRound,
   shouldDeferQuit,
   evaluateQuitCleanup,
   resetFailedUpdaterInstallFlag,
@@ -630,7 +960,11 @@ module.exports = {
   isExplicitServerCommand,
   parseCommandLine,
   buildNpxArgs,
+  buildNpxLatestArgs,
   isValidPinnedRuntimeManifest,
+  resolveRuntimeChoicePersistence,
+  reconcileRuntimeSettings,
+  selectDshUpdateTarget,
   selectRuntimeStrategy,
   connectionPhaseProgress,
   getPhaseElapsedMs,
@@ -639,5 +973,7 @@ module.exports = {
   quoteWindowsArg,
   buildLauncherInvocation,
   maskSensitiveText,
-  buildProxyEnvironment
+  buildProxyEnvironment,
+  buildDshNetworkEnvironment,
+  findInheritedProxy
 };

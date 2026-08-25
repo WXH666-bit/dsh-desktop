@@ -168,7 +168,7 @@
     <div class="row" id="updateRow" style="display:none">
       <div>
         <div class="label">更新 DSH</div>
-        <div class="desc">执行 npm install -g @deepseek-ai/dsh（仅在你明确触发更新时运行）</div>
+        <div class="desc">按当前实际运行形式更新：全局 dsh 使用 npm，npx 缓存使用 @deepseek-ai/dsh@latest（仅在你明确触发更新时运行）</div>
       </div>
       <button class="action ghost" id="btnUpdate">检查并更新</button>
     </div>
@@ -205,6 +205,20 @@
       <input id="proxyInput" type="text" placeholder="如 http://127.0.0.1:7890" style="flex:1;background:#1a2440;color:var(--text);border:1px solid #2a3450;border-radius:8px;padding:7px 10px;font-size:13px" />
       <button class="action ghost" id="btnProxySave">保存</button>
       <button class="action ghost" id="btnProxyDetect">自动检测</button>
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="row">
+      <div style="flex:1">
+        <div class="label">无代理时的 npm 镜像</div>
+        <div class="desc">仅影响 DSH 的 npm/npx 下载；代理存在时不会覆盖代理。必须是无凭据、无查询/片段的 http/https URL。</div>
+      </div>
+      <span class="status" id="npmRegistryStatus"></span>
+    </div>
+    <div class="row" style="margin-top:10px">
+      <input id="npmRegistryInput" type="text" placeholder="https://registry.npmmirror.com" style="flex:1;background:#1a2440;color:var(--text);border:1px solid #2a3450;border-radius:8px;padding:7px 10px;font-size:13px" />
+      <button class="action ghost" id="btnNpmRegistrySave">保存</button>
     </div>
   </div>
 

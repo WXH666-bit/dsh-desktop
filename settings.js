@@ -14,8 +14,16 @@
 
   let currentMode = 'auto';
   let dshFound = false;
+  let dshTarget = 'auto';
+  let dshSource = '';
+  let dshVersion = '';
+  let dshCanUpdate = false;
+  let dshDetail = '';
+  let detectGeneration = 0;
   let proxyInput = null;
   let proxyStatus = null;
+  let npmRegistryInput = null;
+  let npmRegistryStatus = null;
 
   function segSelect(container, value) {
     container.querySelectorAll('button').forEach((b) =>
@@ -46,6 +54,13 @@
         proxyStatus.className = 'status';
       }
     }
+    if (npmRegistryInput) {
+      npmRegistryInput.value = settings.npmRegistry || 'https://registry.npmmirror.com';
+      if (npmRegistryStatus) {
+        npmRegistryStatus.textContent = '已加载';
+        npmRegistryStatus.className = 'status';
+      }
+    }
     return response;
   }
 
@@ -68,20 +83,48 @@
   }
 
   async function detectDsh() {
+    const generation = ++detectGeneration;
     elDshStatus.textContent = '检测中…';
     elDshStatus.className = 'status';
     try {
       const r = await window.dshBridge.detectDsh();
-      dshFound = r.found;
-      if (r.found) {
-        elDshStatus.textContent = r.version ? `已安装 ${r.version}` : '已安装';
+      if (generation !== detectGeneration) return;
+      if (r?.busy) {
+        dshFound = false;
+        dshTarget = currentMode;
+        dshSource = '';
+        dshVersion = '';
+        dshCanUpdate = false;
+        dshDetail = r.message || r.detail || '当前操作进行中';
+        elDshStatus.textContent = dshDetail;
+        elDshStatus.className = 'status';
+        refreshModeUi();
+        return;
+      }
+      dshTarget = r?.target === 'global' || r?.target === 'npx' || r?.target === 'custom' ? r.target : 'auto';
+      dshSource = r?.source === 'global' || r?.source === 'npx' || r?.source === 'custom' ? r.source : '';
+      dshVersion = r?.version || '';
+      dshFound = !!r?.found;
+      dshCanUpdate = !!r?.canUpdate;
+      dshDetail = r?.detail || '';
+      if (dshFound) {
+        const sourceText = dshSource === 'npx' ? 'npx 缓存' : dshSource === 'custom' ? '自定义命令' : '全局 dsh';
+        elDshStatus.textContent = dshVersion ? `已安装 ${dshVersion}（${sourceText}）` : `已安装（${sourceText}）`;
         elDshStatus.className = 'status ok';
       } else {
-        elDshStatus.textContent = '未检测到全局 dsh';
+        elDshStatus.textContent = dshSource === 'custom'
+          ? `自定义 DSH 不可用${dshDetail ? `：${dshDetail}` : ''}`
+          : dshTarget === 'npx' ? '未检测到 npx 缓存' : '未检测到可用 DSH';
         elDshStatus.className = 'status bad';
       }
     } catch (e) {
+      if (generation !== detectGeneration) return;
       dshFound = false;
+      dshTarget = currentMode;
+      dshSource = '';
+      dshVersion = '';
+      dshCanUpdate = false;
+      dshDetail = '';
       elDshStatus.textContent = '检测失败';
       elDshStatus.className = 'status bad';
     }
@@ -91,20 +134,41 @@
   function refreshModeUi() {
     segSelect(elMode, currentMode);
     if (currentMode === 'global') {
-      elModeDesc.textContent = dshFound
-        ? '使用已验证的全局 dsh web；缺失时启动页会询问是否安装'
+      elModeDesc.textContent = dshSource === 'global' && dshFound
+        ? '当前使用已验证的全局 dsh web'
         : '未检测到全局 dsh；启动页会提供一次性全局安装选项';
-      elUpdateRow.style.display = 'flex';
-      btnUpdate.disabled = !dshFound;
-      btnUpdate.title = dshFound ? '' : '未检测到全局 dsh，无法更新';
+      elUpdateRow.style.display = dshCanUpdate && dshSource === 'global' ? 'flex' : 'none';
+      btnUpdate.disabled = !(dshCanUpdate && dshSource === 'global');
+      btnUpdate.title = dshCanUpdate && dshSource === 'global' ? '' : '未检测到全局 dsh，无法更新';
     } else if (currentMode === 'npx') {
-      elModeDesc.textContent = '使用 npx 缓存中的固定版本；缺失时启动页会询问是否下载';
+      elModeDesc.textContent = dshSource === 'npx' && dshFound
+        ? `当前使用 npx 缓存中的固定版本${dshVersion ? `（${dshVersion}）` : ''}`
+        : '未检测到 npx 缓存；启动页会提供一次性下载选项';
+      elUpdateRow.style.display = dshCanUpdate && dshSource === 'npx' ? 'flex' : 'none';
+      btnUpdate.disabled = !(dshCanUpdate && dshSource === 'npx');
+      btnUpdate.title = dshCanUpdate && dshSource === 'npx' ? '' : '未检测到 npx 缓存，无法更新';
+    } else if (dshSource === 'custom') {
+      elModeDesc.textContent = dshFound
+        ? `自动模式当前使用自定义启动命令${dshVersion ? `（${dshVersion}）` : ''}；自定义命令需自行更新`
+        : `检测到自定义启动命令；${dshDetail || '自定义命令需自行更新'}`;
       elUpdateRow.style.display = 'none';
-      elLog.style.display = 'none';
+      btnUpdate.disabled = true;
+      btnUpdate.title = '自定义命令需自行更新';
+    } else if (dshSource === 'npx' && dshFound) {
+      elModeDesc.textContent = `自动模式当前使用 npx 缓存固定版本${dshVersion ? `（${dshVersion}）` : ''}`;
+      elUpdateRow.style.display = dshCanUpdate ? 'flex' : 'none';
+      btnUpdate.disabled = !dshCanUpdate;
+      btnUpdate.title = dshCanUpdate ? '' : '当前没有可更新的 DSH 运行时';
+    } else if (dshSource === 'global' && dshFound) {
+      elModeDesc.textContent = `自动模式当前使用全局 dsh${dshVersion ? `（${dshVersion}）` : ''}`;
+      elUpdateRow.style.display = dshCanUpdate ? 'flex' : 'none';
+      btnUpdate.disabled = !dshCanUpdate;
+      btnUpdate.title = dshCanUpdate ? '' : '当前没有可更新的 DSH 运行时';
     } else {
-      elModeDesc.textContent = '目标可用则直接连接；否则按缓存 npx、全局 dsh 顺序自动选择';
+      elModeDesc.textContent = '目标可用则直接连接；否则按已记录偏好选择 npx 缓存或全局 dsh';
       elUpdateRow.style.display = 'none';
-      elLog.style.display = 'none';
+      btnUpdate.disabled = true;
+      btnUpdate.title = '未检测到可更新的 DSH 运行时';
     }
   }
 
@@ -143,10 +207,11 @@
       const previous = currentMode;
       currentMode = b.dataset.v;
       refreshModeUi();
-      await persistSetting({ serverMode: currentMode }, () => {
+      const saved = await persistSetting({ serverMode: currentMode }, () => {
         currentMode = previous;
         refreshModeUi();
       });
+      if (saved) await detectDsh();
     })
   );
 
@@ -180,7 +245,7 @@
     btnUpdate.disabled = false;
     btnUpdate.textContent = '检查并更新';
     elLog.textContent += result.ok
-      ? '\n✓ 更新完成'
+      ? (result.restartRequired ? '\n✓ 更新完成，请重启应用后生效' : '\n✓ 更新完成')
       : `\n✗ 更新失败（${result.msg}）`;
     elLog.scrollTop = elLog.scrollHeight;
     detectDsh(); // 更新后重新探测版本
@@ -377,6 +442,8 @@
   // ---------------- 更新代理 ----------------
   proxyInput = $('proxyInput');
   proxyStatus = $('proxyStatus');
+  npmRegistryInput = $('npmRegistryInput');
+  npmRegistryStatus = $('npmRegistryStatus');
 
   $('btnProxySave').addEventListener('click', async () => {
     const v = proxyInput.value.trim();
@@ -411,7 +478,9 @@
     try {
       const r = await window.dshBridge.detectProxy(true); // force 忽略手填，探测可用代理
       if (!r || typeof r !== 'object') throw new Error('代理检测返回数据无效');
-      proxyStatus.textContent = `${r.source || '未检测到可用代理'}${r.usable ? '：' + r.proxy : ''}`;
+      proxyStatus.textContent = r.usable
+        ? `已检测到代理（来源：${r.source || '自动检测'}）`
+        : (r.source || '未检测到可用代理');
       proxyStatus.className = 'status ' + (r.usable ? 'ok' : 'bad');
       if (r.usable && !proxyInput.value.trim()) {
         proxyInput.value = r.proxy; // 提示用户可保存
@@ -421,6 +490,30 @@
       proxyStatus.className = 'status bad';
     } finally {
       btnProxyDetect.disabled = false;
+    }
+  });
+
+  // ---------------- 无代理时的 npm 镜像 ----------------
+  $('btnNpmRegistrySave').addEventListener('click', async () => {
+    const value = npmRegistryInput.value.trim();
+    npmRegistryStatus.textContent = '保存中…';
+    npmRegistryStatus.className = 'status';
+    try {
+      const saved = await window.dshBridge.setSettings({ npmRegistry: value });
+      if (!saved || !saved.ok) throw new Error(saved?.message || '镜像保存失败');
+      // The main process normalises an empty value back to the documented
+      // default; reflect that canonical value instead of leaving a blank
+      // field that would be surprising on the next settings load.
+      const refreshed = await window.dshBridge.getSettings();
+      const canonical = refreshed?.settings?.npmRegistry || 'https://registry.npmmirror.com';
+      npmRegistryInput.value = canonical;
+      npmRegistryStatus.textContent = '已保存（仅影响 DSH 的 npm/npx 下载）';
+      npmRegistryStatus.className = 'status ok';
+      setTimeout(() => { npmRegistryStatus.className = 'status'; }, 4000);
+    } catch (error) {
+      try { await loadSettingsIntoUi(); } catch { /* preserve the input on read failure */ }
+      npmRegistryStatus.textContent = `保存失败：${error?.message || '设置服务不可用'}`;
+      npmRegistryStatus.className = 'status bad';
     }
   });
 })();
