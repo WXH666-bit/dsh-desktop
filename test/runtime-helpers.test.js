@@ -5,7 +5,18 @@ const assert = require('node:assert/strict');
 
 const {
   normalizeProxySetting,
+  buildProxyEnvironment,
+  maskSensitiveText,
+  buildNpxArgs,
+  isValidPinnedRuntimeManifest,
   sanitizeSettings,
+  selectRuntimeStrategy,
+  isLegacyNpxServerCommand,
+  isExplicitServerCommand,
+  parseCommandLine,
+  connectionPhaseProgress,
+  getPhaseElapsedMs,
+  createConnectionStatus,
   validateSettingsPatch,
   parseWindowsProxyRegistry,
   parseWindowsProxyServer,
@@ -17,6 +28,9 @@ const {
   createScopedNavigationAuthorizer,
   decideUpdateOperationLock,
   isChildProcessRunning,
+  resolveStoppedChildReference,
+  shouldDeferQuit,
+  evaluateQuitCleanup,
   resetFailedUpdaterInstallFlag
 } = require('../runtime-helpers');
 
@@ -38,6 +52,70 @@ test('settings values are cleaned and patches are allow-listed', () => {
   assert.equal(validateSettingsPatch({ proxy: 'https://proxy.example:8443' }).patch.proxy,
     'https://proxy.example:8443');
   assert.equal(validateSettingsPatch({ arbitrary: true }).ok, false);
+});
+
+test('legacy npx setting migrates once while explicit npx remains selectable', () => {
+  assert.equal(sanitizeSettings({ serverMode: 'npx' }).serverMode, 'auto');
+  assert.equal(sanitizeSettings({ serverMode: 'npx', serverModeMigrated: true }).serverMode, 'npx');
+  assert.equal(sanitizeSettings({ serverMode: 'npx', settingsSchemaVersion: 2 }).serverMode, 'npx');
+  assert.equal(validateSettingsPatch({ serverMode: 'npx' }).patch.serverMode, 'npx');
+});
+
+test('pinned npx args stay offline and manifests reject unknown/future schemas', () => {
+  assert.deepEqual(buildNpxArgs('0.1.1-rc.2', ['dsh', 'web']), [
+    '--yes', '--offline', '--package', '@deepseek-ai/dsh@0.1.1-rc.2', 'dsh', 'web'
+  ]);
+  assert.deepEqual(buildNpxArgs('0.1.1', ['dsh', '--version'], { offline: false }), [
+    '--yes', '--prefer-offline', '--package', '@deepseek-ai/dsh@0.1.1', 'dsh', '--version'
+  ]);
+  const valid = { schemaVersion: 1, package: '@deepseek-ai/dsh', pinnedVersion: '0.1.1' };
+  assert.equal(isValidPinnedRuntimeManifest(valid, 1), true);
+  assert.equal(isValidPinnedRuntimeManifest({ ...valid, schemaVersion: 2 }, 1), false);
+  assert.equal(isValidPinnedRuntimeManifest({ ...valid, schemaVersion: 0 }, 1), false);
+  assert.equal(isValidPinnedRuntimeManifest({ ...valid, pinnedVersion: 'latest' }, 1), false);
+});
+
+test('auto runtime choice honors preference, otherwise pinned npx when both exist, then global/choice', () => {
+  assert.deepEqual(selectRuntimeStrategy({ mode: 'auto', npxUsable: true, globalUsable: true }), { kind: 'npx' });
+  assert.deepEqual(selectRuntimeStrategy({ mode: 'auto', npxUsable: false, globalUsable: true }), { kind: 'global' });
+  assert.deepEqual(selectRuntimeStrategy({ mode: 'auto', npxUsable: false, globalUsable: false }), { kind: 'choose-runtime', reason: 'no-runtime' });
+  assert.deepEqual(selectRuntimeStrategy({ mode: 'global', globalUsable: false }), { kind: 'choose-runtime', reason: 'global-missing' });
+  assert.deepEqual(selectRuntimeStrategy({ mode: 'npx', npxUsable: false }), { kind: 'choose-runtime', reason: 'npx-missing' });
+});
+
+test('custom command recognition ignores only the shipped legacy npx default', () => {
+  assert.equal(isLegacyNpxServerCommand('npx -y @deepseek-ai/dsh web'), true);
+  assert.equal(isLegacyNpxServerCommand('  NPX   -Y   @DeepSeek-AI/DSH   WEB  '), true);
+  assert.equal(isLegacyNpxServerCommand('npx -y @deepseek-ai/dsh@0.1.1 web'), false);
+  assert.equal(isExplicitServerCommand('npx -y @deepseek-ai/dsh@0.1.1 web'), true);
+  assert.equal(isExplicitServerCommand('npx -y @deepseek-ai/dsh web'), false);
+  assert.equal(isExplicitServerCommand('dsh web'), true);
+  assert.deepEqual(parseCommandLine('"C:\\Program Files\\dsh.cmd" web'), {
+    ok: true,
+    args: ['C:\\Program Files\\dsh.cmd', 'web']
+  });
+  assert.equal(parseCommandLine('dsh web & whoami').ok, false);
+});
+
+test('connection progress is phase-based and wait-ready never reaches fake 100', () => {
+  assert.equal(connectionPhaseProgress('choose-runtime', 1000, 600000), null);
+  assert.equal(connectionPhaseProgress('wait-ready', 0, 600000), 70);
+  assert.equal(connectionPhaseProgress('wait-ready', 600000, 600000), 95);
+  assert.equal(getPhaseElapsedMs({ phaseStartedAt: 1000, elapsedMs: 0 }, 2500), 1500);
+  assert.equal(getPhaseElapsedMs({ phaseStartedAt: 1000, elapsedMs: 2200 }, 2500), 2200);
+  const status = createConnectionStatus({ phase: 'wait-ready', text: '等待', startedAt: 100, phaseStartedAt: 100, elapsedMs: 1000, timeoutMs: 10000 });
+  assert.equal(status.progress, 72.5);
+  assert.equal(status.indeterminate, false);
+  assert.equal(createConnectionStatus({ phase: 'error', text: '失败' }).kind, 'error');
+});
+
+test('proxy child environment preserves loopback exclusions and redacts credentials', () => {
+  const env = buildProxyEnvironment('http://user:secret@proxy.example:8080', { NO_PROXY: 'example.test' });
+  assert.equal(env.HTTP_PROXY, 'http://user:secret@proxy.example:8080');
+  assert.equal(env.npm_config_https_proxy, env.HTTPS_PROXY);
+  assert.match(env.NO_PROXY, /localhost/);
+  assert.match(env.NO_PROXY, /127\.0\.0\.1/);
+  assert.equal(maskSensitiveText('proxy=http://user:secret@proxy.example:8080'), 'proxy=http://***:***@proxy.example:8080');
 });
 
 test('Windows proxy parser honors enable flag, keyed values, and SOCKS port 1080', () => {
@@ -103,6 +181,41 @@ test('once completion ignores a child error followed by close', () => {
   assert.deepEqual(calls, [[false, 'spawn error']]);
 });
 
+test('quit gate remains closed while cleanup is in flight, even after child refs clear', () => {
+  assert.deepEqual(shouldDeferQuit({
+    cleanupInFlight: true,
+    cleanupFinished: false,
+    hasActiveChildren: false
+  }), { prevent: true, reason: 'cleanup-in-flight' });
+  assert.deepEqual(shouldDeferQuit({
+    cleanupInFlight: false,
+    cleanupFinished: false,
+    hasActiveChildren: true
+  }), { prevent: true, reason: 'cleanup-needed' });
+  assert.equal(shouldDeferQuit({ cleanupFinished: true }).prevent, false);
+});
+
+test('quit cleanup requires true stop results and confirmed dead children', () => {
+  assert.equal(evaluateQuitCleanup({
+    stopUpdateOk: false,
+    stopServerOk: true,
+    updateAlive: false,
+    serverAlive: false
+  }).ok, false);
+  assert.equal(evaluateQuitCleanup({
+    stopUpdateOk: true,
+    stopServerOk: true,
+    updateAlive: true,
+    serverAlive: false
+  }).ok, false);
+  assert.equal(evaluateQuitCleanup({
+    stopUpdateOk: true,
+    stopServerOk: true,
+    updateAlive: false,
+    serverAlive: false
+  }).ok, true);
+});
+
 test('loading navigation authorization is scoped and one-shot', () => {
   const guard = createScopedNavigationAuthorizer('file:///app/loading.html');
   assert.equal(guard.consume('file:///app/loading.html'), false);
@@ -131,6 +244,16 @@ test('child process liveness and guarded updater retry reset are testable', () =
   assert.equal(updater.quitAndInstallCalled, false);
   assert.equal(resetFailedUpdaterInstallFlag(updater, '6.9.0'), false);
   assert.equal(resetFailedUpdaterInstallFlag({ quitAndInstallCalled: true }, '6.8.9'), true);
+});
+
+test('server stop reference cleanup preserves failed and replaced children', () => {
+  const child = { pid: 11 };
+  const replacement = { pid: 12 };
+  assert.equal(resolveStoppedChildReference(child, child, false, false), child);
+  assert.equal(resolveStoppedChildReference(child, child, true, false), null);
+  assert.equal(resolveStoppedChildReference(child, child, false, true), null);
+  assert.equal(resolveStoppedChildReference(replacement, child, true, true), replacement);
+  assert.equal(resolveStoppedChildReference(null, child, false, true), null);
 });
 
 test('update operation lock rejects install during download finalization and retries after release', () => {

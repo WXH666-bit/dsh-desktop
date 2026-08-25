@@ -58,6 +58,15 @@ if (isExactLoadingDocument()) {
   contextBridge.exposeInMainWorld('dshBridge', {
     retryConnect: () => ipcRenderer.invoke('retry-connect'),
     openConfigFolder: () => ipcRenderer.invoke('open-config-folder'),
-    onStatus: (cb) => ipcRenderer.on('conn-status', (_e, status) => cb(status))
+    chooseRuntime: (choice) => ipcRenderer.invoke('connection:choose-runtime', choice),
+    onStatus: (cb) => {
+      const listener = (_e, status) => cb(status);
+      ipcRenderer.on('conn-status', listener);
+      // Register first, then ask the main process for the exact latest
+      // snapshot; this closes the early-loading race without exposing the
+      // bridge on any remote target document.
+      void ipcRenderer.invoke('loading:subscribe').catch(() => {});
+      return () => ipcRenderer.removeListener('conn-status', listener);
+    }
   });
 }

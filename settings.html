@@ -160,14 +160,15 @@
       </div>
       <span class="status" id="dshStatus">检测中…</span>
       <div class="seg" id="serverMode">
-        <button data-v="npx">npx 自动获取</button>
-        <button data-v="global">全局安装的 dsh</button>
+        <button data-v="auto">自动选择</button>
+        <button data-v="global">全局 dsh</button>
+        <button data-v="npx">npx 缓存</button>
       </div>
     </div>
     <div class="row" id="updateRow" style="display:none">
       <div>
         <div class="label">更新 DSH</div>
-        <div class="desc">执行 npm install -g @deepseek-ai/dsh@latest（仅全局安装模式可用）</div>
+        <div class="desc">执行 npm install -g @deepseek-ai/dsh（仅在你明确触发更新时运行）</div>
       </div>
       <button class="action ghost" id="btnUpdate">检查并更新</button>
     </div>
@@ -209,7 +210,7 @@
 
   <div class="footer">
     · 服务启动方式修改后，重启应用生效<br />
-    · npx 模式每次启动都会尝试使用最新版 DSH，无需手动更新
+    · 自动模式优先复用已固定的 npx 缓存或全局 dsh；缺少运行时会在启动页询问
   </div>
 
   <script src="settings.js"></script>

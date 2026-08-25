@@ -25,22 +25,23 @@ dsh-desktop/
 ├── runtime-helpers.js # 主进程与测试共用的纯状态/格式校验规则
 ├── config.json    # 核心配置（改这里即可适配你的部署）
 ├── assets/
-│   └── icon.png   # 应用图标（打包时自动生成各平台格式）
+│   ├── icon.png   # 应用图标（打包时自动生成各平台格式）
+│   └── loading-mascot.png # 等待页鲸鱼娘母版（RGBA）
 └── package.json   # 依赖与打包配置（electron-builder）
 ```
 
 ## 快速开始（本地运行）
 
-要求：Node.js ≥ 22.12.0（[下载](https://nodejs.org/)），首次运行会自动通过 npx 下载 DSH。
+要求：Node.js ≥ 22.12.0（[下载](https://nodejs.org/)）。本地目标首次启动时，等待页会让你选择全局安装或下载到 npx 缓存，不会静默改变系统环境。
 
 ```bash
 npm install     # 安装 Electron 与打包工具
 npm start       # 启动桌面壳
 ```
 
-启动流程：等待页出现 → 自动执行 `npx -y @deepseek-ai/dsh web` → 服务就绪 → 自动进入 DSH 界面。
+启动流程：等待页出现 → 探测目标、代理和可复用运行时 →（必要时）选择“安装到全局”或“下载到缓存”→ 固定版本启动 → 服务就绪 → 自动进入 DSH 界面。自动模式优先复用已记录的用户形式；无偏好时，有效 pinned npx manifest 优先于全局 dsh，否则使用全局 dsh。缓存 npx 版本会写入 userData manifest，后续使用 `@deepseek-ai/dsh@<version>`、`--offline` 与 `--prefer-offline`，不会每次请求 latest。
 
-> 首次启动 DSH 需要下载依赖，可能耗时几分钟；之后的启动会快很多。
+> 全局安装会执行 `npm install -g @deepseek-ai/dsh`，可能需要权限并影响系统其他调用；缓存选项不安装全局命令。若 DSH 在就绪前退出，等待页会显示退出码、stderr 尾部和文件路径（包括 `~/.dsh` 配置错误），而不是无提示轮询至 600 秒。
 
 ## 配置说明（config.json）
 
@@ -48,7 +49,7 @@ npm start       # 启动桌面壳
 |------|--------|------|
 | `targetUrl` | `http://127.0.0.1:3080` | DSH Web UI 地址。远程部署填服务器地址（如 `https://dsh.example.com`） |
 | `autoStartServer` | `true` | 目标为本机地址且未就绪时，自动执行 `serverCommand`。远程部署可设 `false` |
-| `serverCommand` | `npx -y @deepseek-ai/dsh web` | 拉起 DSH 服务的命令（可换成 `dsh web` 或自定义启动脚本） |
+| `serverCommand` | `npx -y @deepseek-ai/dsh web`（旧默认） | 仅当改为明确的自定义命令时覆盖运行时选择；旧默认字符串会迁移到 auto，不会阻塞缓存/全局策略 |
 | `serverCwd` | `""` | 服务工作目录，默认用户主目录 |
 | `serverTimeout` | `600` | 等待服务就绪的上限（秒） |
 | `windowTitle` | `DS Harness` | 窗口标题 |

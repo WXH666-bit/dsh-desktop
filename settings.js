@@ -12,7 +12,7 @@
   const btnUpdate = $('btnUpdate');
   const elLog = $('updateLog');
 
-  let currentMode = 'npx';
+  let currentMode = 'auto';
   let dshFound = false;
   let proxyInput = null;
   let proxyStatus = null;
@@ -36,7 +36,7 @@
     }
     const { settings, loginItemActual } = response;
     elLogin.checked = loginItemActual !== undefined ? !!loginItemActual : !!settings.loginItem;
-    currentMode = settings.serverMode === 'global' ? 'global' : 'npx';
+    currentMode = settings.serverMode === 'global' || settings.serverMode === 'npx' ? settings.serverMode : 'auto';
     segSelect(elClose, settings.closeAction === 'tray' ? 'tray' : 'exit');
     refreshModeUi();
     if (proxyInput) {
@@ -92,13 +92,17 @@
     segSelect(elMode, currentMode);
     if (currentMode === 'global') {
       elModeDesc.textContent = dshFound
-        ? '使用全局安装的 dsh web 命令启动，启动更快'
-        : '未检测到全局 dsh，选择此模式将无法启动服务';
+        ? '使用已验证的全局 dsh web；缺失时启动页会询问是否安装'
+        : '未检测到全局 dsh；启动页会提供一次性全局安装选项';
       elUpdateRow.style.display = 'flex';
       btnUpdate.disabled = !dshFound;
       btnUpdate.title = dshFound ? '' : '未检测到全局 dsh，无法更新';
+    } else if (currentMode === 'npx') {
+      elModeDesc.textContent = '使用 npx 缓存中的固定版本；缺失时启动页会询问是否下载';
+      elUpdateRow.style.display = 'none';
+      elLog.style.display = 'none';
     } else {
-      elModeDesc.textContent = '通过 npx 自动下载运行（无需预装，首次较慢）';
+      elModeDesc.textContent = '目标可用则直接连接；否则按缓存 npx、全局 dsh 顺序自动选择';
       elUpdateRow.style.display = 'none';
       elLog.style.display = 'none';
     }

@@ -7,7 +7,7 @@
 const DEFAULT_SETTINGS = Object.freeze({
   loginItem: false,
   closeAction: 'exit',
-  serverMode: 'npx',
+  serverMode: 'auto',
   proxy: ''
 });
 
@@ -28,12 +28,56 @@ function normalizeProxySetting(value) {
   return proxy;
 }
 
+function maskSensitiveText(value) {
+  return String(value || '').replace(/([a-z][a-z\d+.-]*:\/\/)([^\s/@]+):([^\s/@]+)@/gi, '$1***:***@');
+}
+
+function buildProxyEnvironment(proxyUrl, baseEnv = {}) {
+  const env = { ...baseEnv };
+  const proxy = normalizeProxySetting(proxyUrl);
+  if (!proxy) return env;
+  const parsed = new URL(proxy);
+  const safeProxy = proxy;
+  env.HTTP_PROXY = safeProxy;
+  env.HTTPS_PROXY = safeProxy;
+  env.ALL_PROXY = safeProxy;
+  env.http_proxy = safeProxy;
+  env.https_proxy = safeProxy;
+  env.all_proxy = safeProxy;
+  env.npm_config_proxy = safeProxy;
+  env.npm_config_https_proxy = safeProxy;
+  const noProxy = String(env.NO_PROXY || env.no_proxy || '').split(',').map((part) => part.trim()).filter(Boolean);
+  for (const host of ['localhost', '127.0.0.1', '::1']) {
+    if (!noProxy.includes(host)) noProxy.push(host);
+  }
+  env.NO_PROXY = noProxy.join(',');
+  env.no_proxy = env.NO_PROXY;
+  // Keep this parsed value referenced so URL validation cannot be optimized
+  // away by future refactors; credentials remain in the child env only when
+  // the user explicitly configured them.
+  void parsed;
+  return env;
+}
+
+// `npx` was the pre-1.3 setting value.  Keep accepting it at the boundary,
+// but never let it reach the runtime selector: auto owns the safe fallback
+// chain now (cached pinned npx -> global -> explicit user choice).
+function normalizeServerMode(value, fallback = 'auto') {
+  if (value === 'auto' || value === 'global' || value === 'npx') return value;
+  return fallback;
+}
+
 function sanitizeSettings(raw, defaults = DEFAULT_SETTINGS) {
   const sanitized = { ...defaults };
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return sanitized;
   if (typeof raw.loginItem === 'boolean') sanitized.loginItem = raw.loginItem;
   if (raw.closeAction === 'exit' || raw.closeAction === 'tray') sanitized.closeAction = raw.closeAction;
-  if (raw.serverMode === 'npx' || raw.serverMode === 'global') sanitized.serverMode = raw.serverMode;
+  // Files written before the runtime preference schema existed used npx as
+  // the default. Treat only that unmarked value as legacy; an explicit npx
+  // chosen after migration carries the marker and must remain npx.
+  const marked = raw.serverModeMigrated === true || Number(raw.settingsSchemaVersion) >= 2;
+  if (raw.serverMode === 'npx') sanitized.serverMode = marked ? 'npx' : 'auto';
+  else sanitized.serverMode = normalizeServerMode(raw.serverMode, sanitized.serverMode);
   const proxy = normalizeProxySetting(raw.proxy);
   if (proxy !== null) sanitized.proxy = proxy;
   return sanitized;
@@ -57,7 +101,11 @@ function validateSettingsPatch(patch) {
       if (value !== 'exit' && value !== 'tray') return { ok: false, message: 'closeAction 值无效' };
       normalized.closeAction = value;
     } else if (key === 'serverMode') {
-      if (value !== 'npx' && value !== 'global') return { ok: false, message: 'serverMode 值无效' };
+      if (value !== 'npx' && value !== 'auto' && value !== 'global') {
+        return { ok: false, message: 'serverMode 值无效' };
+      }
+      // Patch values originate from an explicit settings action, so npx is
+      // intentionally preserved instead of being treated as legacy data.
       normalized.serverMode = value;
     } else if (key === 'proxy') {
       const proxy = normalizeProxySetting(value);
@@ -321,6 +369,33 @@ function isChildProcessRunning(proc) {
     && (proc.signalCode === null || proc.signalCode === undefined);
 }
 
+function resolveStoppedChildReference(current, target, stopped, childExited) {
+  if (current !== target) return current;
+  return stopped === true || childExited === true ? null : current;
+}
+
+function shouldDeferQuit({ cleanupInFlight = false, cleanupFinished = false, hasActiveChildren = false } = {}) {
+  if (cleanupInFlight && !cleanupFinished) return { prevent: true, reason: 'cleanup-in-flight' };
+  if (!cleanupFinished && hasActiveChildren) return { prevent: true, reason: 'cleanup-needed' };
+  return { prevent: false, reason: '' };
+}
+
+function evaluateQuitCleanup({
+  stopUpdateOk = false,
+  stopServerOk = false,
+  updateAlive = false,
+  serverAlive = false
+} = {}) {
+  const updateStopped = stopUpdateOk === true && !updateAlive;
+  const serverStopped = stopServerOk === true && !serverAlive;
+  return {
+    ok: updateStopped && serverStopped,
+    updateStopped,
+    serverStopped,
+    message: updateStopped && serverStopped ? '' : '退出清理未确认所有子进程退出'
+  };
+}
+
 // electron-updater 6.8.9's BaseUpdater.install() sets this protected runtime
 // field before doInstall(), but only BaseUpdater.quitAndInstall() resets it on
 // a false result.  Access is deliberately version- and shape-guarded: a
@@ -338,11 +413,174 @@ function resetFailedUpdaterInstallFlag(updater, runtimeVersion, expectedVersion 
   }
 }
 
+const CONNECTION_PHASE_PROGRESS = Object.freeze({
+  probe: 5,
+  'detect-managed': 20,
+  'detect-proxy': 12,
+  'detect-global': 35,
+  'choose-runtime': null,
+  'install-global': null,
+  'prepare-npx': null,
+  'launch-npx': 60,
+  'launch-managed': 60,
+  'launch-global': 60,
+  'launch-custom': 60,
+  'wait-ready': 70,
+  ready: 100,
+  error: null
+});
+
+function normalizeCommandText(value) {
+  return typeof value === 'string' ? value.trim().replace(/\s+/g, ' ') : '';
+}
+
+function isLegacyNpxServerCommand(value) {
+  const command = normalizeCommandText(value);
+  return /^npx(?:\.cmd)?\s+-y\s+@deepseek-ai\/dsh\s+web$/i.test(command);
+}
+
+function isExplicitServerCommand(value, legacyDefault = 'npx -y @deepseek-ai/dsh web') {
+  const command = normalizeCommandText(value);
+  if (!command || isLegacyNpxServerCommand(command)) return false;
+  return normalizeCommandText(legacyDefault) !== command || !isLegacyNpxServerCommand(legacyDefault);
+}
+
+// A deliberately small argv parser for a user-supplied config override. It
+// never invokes a shell: shell metacharacters are rejected and quotes only
+// group an argument containing spaces. This supports the normal forms used in
+// config.json (`dsh web`, `"C:\\tools\\dsh.cmd" web`) without pretending to
+// implement a shell language.
+function parseCommandLine(value) {
+  const input = normalizeCommandText(value);
+  if (!input || /[\r\n;&|<>`]/.test(input)) return { ok: false, args: [], message: '启动命令包含不安全字符' };
+  const args = [];
+  let token = '';
+  let quote = '';
+  let escaped = false;
+  for (const char of input) {
+    if (escaped) {
+      token += char;
+      escaped = false;
+      continue;
+    }
+    if (quote) {
+      if (char === quote) quote = '';
+      else token += char;
+      continue;
+    }
+    if (char === '"' || char === "'") {
+      quote = char;
+    } else if (/\s/.test(char)) {
+      if (token) {
+        args.push(token);
+        token = '';
+      }
+    } else {
+      token += char;
+    }
+  }
+  if (escaped) token += '\\';
+  if (quote) return { ok: false, args: [], message: '启动命令引号不匹配' };
+  if (token) args.push(token);
+  return args.length ? { ok: true, args } : { ok: false, args: [], message: '启动命令为空' };
+}
+
+function buildNpxArgs(pinnedVersion, command = ['dsh', '--version'], { offline = true } = {}) {
+  const version = String(pinnedVersion || '').trim();
+  if (!/^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$/.test(version)) return [];
+  return ['--yes', offline ? '--offline' : '--prefer-offline', '--package', `@deepseek-ai/dsh@${version}`, ...command];
+}
+
+function isValidPinnedRuntimeManifest(manifest, schemaVersion = 1) {
+  return !!manifest
+    && typeof manifest === 'object'
+    && !Array.isArray(manifest)
+    && manifest.schemaVersion === schemaVersion
+    && manifest.package === '@deepseek-ai/dsh'
+    && typeof manifest.pinnedVersion === 'string'
+    && /^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$/.test(manifest.pinnedVersion);
+}
+
+function selectRuntimeStrategy({
+  mode = 'auto',
+  npxUsable = false,
+  globalUsable = false,
+  preference = ''
+} = {}) {
+  const normalizedMode = normalizeServerMode(mode);
+  if (normalizedMode === 'global') {
+    return globalUsable ? { kind: 'global' } : { kind: 'choose-runtime', reason: 'global-missing' };
+  }
+  if (normalizedMode === 'npx') {
+    return npxUsable ? { kind: 'npx' } : { kind: 'choose-runtime', reason: 'npx-missing' };
+  }
+  if (preference === 'global' && globalUsable) return { kind: 'global' };
+  if (preference === 'npx' && npxUsable) return { kind: 'npx' };
+  if (preference === 'global' && npxUsable) return { kind: 'npx', fallback: true };
+  if (preference === 'npx' && globalUsable) return { kind: 'global', fallback: true };
+  if (!preference && npxUsable) return { kind: 'npx' };
+  if (!preference && globalUsable) return { kind: 'global' };
+  return { kind: 'choose-runtime', reason: 'no-runtime' };
+}
+
+function connectionPhaseProgress(phase, elapsedMs = 0, timeoutMs = 0) {
+  if (phase === 'wait-ready') {
+    const timeout = Math.max(1, Number(timeoutMs) || 1);
+    const elapsed = Math.max(0, Number(elapsedMs) || 0);
+    return Math.min(95, 70 + 25 * Math.min(1, elapsed / timeout));
+  }
+  const value = CONNECTION_PHASE_PROGRESS[phase];
+  return Number.isFinite(value) ? value : null;
+}
+
+function getPhaseElapsedMs({ phaseStartedAt, elapsedMs = 0 } = {}, now = Date.now()) {
+  const started = Number.isFinite(phaseStartedAt) ? phaseStartedAt : now;
+  return Math.max(0, Number(elapsedMs) || 0, now - started);
+}
+
+function createConnectionStatus({
+  kind,
+  phase = 'probe',
+  text = '',
+  detail = '',
+  progress,
+  indeterminate,
+  startedAt = Date.now(),
+  phaseStartedAt = Date.now(),
+  elapsedMs,
+  timeoutMs = 0
+} = {}) {
+  const now = Date.now();
+  const started = Number.isFinite(startedAt) ? startedAt : now;
+  const phaseStarted = Number.isFinite(phaseStartedAt) ? phaseStartedAt : now;
+  const elapsed = Number.isFinite(elapsedMs) ? Math.max(0, elapsedMs) : Math.max(0, now - started);
+  const resolvedProgress = progress === undefined ? connectionPhaseProgress(phase, elapsed, timeoutMs) : progress;
+  return {
+    kind: String(kind || (phase === 'error' ? 'error' : 'loading')),
+    phase: String(phase || 'probe'),
+    progress: Number.isFinite(resolvedProgress) ? Math.max(0, Math.min(100, resolvedProgress)) : null,
+    indeterminate: indeterminate === undefined ? resolvedProgress === null : !!indeterminate,
+    text: String(text || ''),
+    detail: String(detail || ''),
+    startedAt: started,
+    phaseStartedAt: phaseStarted,
+    elapsedMs: elapsed,
+    timeoutMs: Math.max(0, Number(timeoutMs) || 0)
+  };
+}
+
+function formatChildFailure({ code = null, signal = '', stderr = '', error = '' } = {}) {
+  const tail = maskSensitiveText(String(stderr || '').trim().slice(-2000));
+  const reason = error ? maskSensitiveText(String(error)) : (signal ? `信号 ${signal}` : `退出码 ${code === null || code === undefined ? '未知' : code}`);
+  return tail ? `${reason}\n${tail}` : reason;
+}
+
 module.exports = {
   DEFAULT_SETTINGS,
   SETTINGS_KEYS,
   PROXY_PROTOCOLS,
   normalizeProxySetting,
+  normalizeServerMode,
   sanitizeSettings,
   validateSettingsPatch,
   parseRegistryValue,
@@ -358,5 +596,21 @@ module.exports = {
   createScopedNavigationAuthorizer,
   decideUpdateOperationLock,
   isChildProcessRunning,
-  resetFailedUpdaterInstallFlag
+  resolveStoppedChildReference,
+  shouldDeferQuit,
+  evaluateQuitCleanup,
+  resetFailedUpdaterInstallFlag,
+  CONNECTION_PHASE_PROGRESS,
+  isLegacyNpxServerCommand,
+  isExplicitServerCommand,
+  parseCommandLine,
+  buildNpxArgs,
+  isValidPinnedRuntimeManifest,
+  selectRuntimeStrategy,
+  connectionPhaseProgress,
+  getPhaseElapsedMs,
+  createConnectionStatus,
+  formatChildFailure,
+  maskSensitiveText,
+  buildProxyEnvironment
 };

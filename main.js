@@ -27,6 +27,18 @@ const { autoUpdater } = require('electron-updater');
 const {
   DEFAULT_SETTINGS,
   sanitizeSettings,
+  normalizeServerMode,
+  isExplicitServerCommand,
+  parseCommandLine,
+  buildNpxArgs,
+  isValidPinnedRuntimeManifest,
+  selectRuntimeStrategy,
+  createConnectionStatus,
+  connectionPhaseProgress,
+  getPhaseElapsedMs,
+  formatChildFailure,
+  maskSensitiveText,
+  buildProxyEnvironment,
   validateSettingsPatch,
   parseWindowsProxyRegistry,
   determineUpdateCapability,
@@ -37,6 +49,9 @@ const {
   createScopedNavigationAuthorizer,
   decideUpdateOperationLock,
   isChildProcessRunning,
+  resolveStoppedChildReference,
+  shouldDeferQuit,
+  evaluateQuitCleanup,
   resetFailedUpdaterInstallFlag
 } = require('./runtime-helpers');
 
@@ -248,7 +263,7 @@ async function applyProxy(proxyUrl, mode = 'system', token = null) {
       // 只有 setProxy 与连接清理都成功后才改变可观测状态。
       activeProxy = normalized;
       activeProxyMode = requestedMode;
-      log('更新代理已应用:', normalized || '(系统代理)', `mode=${requestedMode}`);
+      log('更新代理已应用:', maskSensitiveText(normalized || '(系统代理)'), `mode=${requestedMode}`);
       return { ok: true, proxy: normalized, mode: requestedMode };
     } catch (e) {
       const message = e && e.message ? e.message : String(e);
@@ -504,7 +519,7 @@ function updateInstallFailure(capability, message, installStarted = false, extra
 // install()：该调用返回 true 后才会进入各平台 doInstall() 的成功路径。
 // 这里复现 quitAndInstall(false, *) 的 setImmediate(before-quit/app.quit)
 // 生命周期，并把应用/服务退出延后到确认 true 之后。
-function startDownloadedUpdateInstall(capability) {
+async function startDownloadedUpdateInstall(capability) {
   if (updateInstallState !== 'idle') {
     return updateInstallFailure(
       capability,
@@ -566,8 +581,16 @@ function startDownloadedUpdateInstall(capability) {
 
   updateInstallState = 'started';
   appUpdateDownloaded = false;
+  const stopped = await killServer();
+  if (stopped !== true) {
+    const message = '更新安装已接受，但服务进程未能确认退出；请手动重启应用完成更新';
+    log(maskSensitiveText(message));
+    return updateInstallFailure(capability, message, true, {
+      restartRequired: true,
+      cleanupFailed: true
+    });
+  }
   app.isQuitting = true;
-  killServer();
   setImmediate(() => {
     try {
       // BaseUpdater.quitAndInstall() emits this event before app.quit(); it is
@@ -643,13 +666,28 @@ const SETTINGS_FILE = path.join(app.getPath('userData'), 'settings.json');
 // 设置校验/清洗规则位于 runtime-helpers.js，主进程与 node:test 共用同一实现。
 
 let userSettings = { ...DEFAULT_SETTINGS };
+let settingsNeedMigration = false;
+let runtimePreference = '';
 try {
-  userSettings = sanitizeSettings(JSON.parse(fs.readFileSync(SETTINGS_FILE, 'utf-8')));
+  const rawSettings = JSON.parse(fs.readFileSync(SETTINGS_FILE, 'utf-8'));
+  settingsNeedMigration = !!(rawSettings && rawSettings.serverMode === 'npx'
+    && rawSettings.serverModeMigrated !== true
+    && Number(rawSettings.settingsSchemaVersion || 0) < 2);
+  runtimePreference = !settingsNeedMigration && rawSettings
+    && (rawSettings.runtimePreference === 'global' || rawSettings.runtimePreference === 'npx')
+    ? rawSettings.runtimePreference
+    : '';
+  userSettings = sanitizeSettings(rawSettings);
 } catch { /* 首次运行无此文件 */ }
 
 function saveSettings() {
   try {
-    fs.writeFileSync(SETTINGS_FILE, JSON.stringify(userSettings, null, 2));
+    fs.writeFileSync(SETTINGS_FILE, JSON.stringify({
+      ...userSettings,
+      runtimePreference,
+      settingsSchemaVersion: 2,
+      serverModeMigrated: true
+    }, null, 2));
     return { ok: true };
   } catch (e) {
     log('保存设置失败:', e.message);
@@ -657,11 +695,17 @@ function saveSettings() {
   }
 }
 
+function persistRuntimePreference(value) {
+  if (value !== 'global' && value !== 'npx') return false;
+  runtimePreference = value;
+  const result = saveSettings();
+  if (!result.ok) log('保存 DSH 运行时偏好失败:', result.message || '无法写入设置文件');
+  return result.ok;
+}
+
 // 根据服务模式返回实际启动命令
 function effectiveServerCommand() {
-  return userSettings.serverMode === 'global'
-    ? 'dsh web'
-    : (config.serverCommand || DEFAULT_CONFIG.serverCommand);
+  return config.serverCommand || DEFAULT_CONFIG.serverCommand;
 }
 
 // 应用开机自启动设置
@@ -703,6 +747,14 @@ function log(...args) {
     reportLogFailure('创建日志目录失败:', error);
   }
   try { console.log(line); } catch { /* ignore */ }
+}
+
+// Persist the one-time npx -> auto migration after the logging primitives have
+// been initialized. A failed write is non-fatal and will be retried next run.
+if (settingsNeedMigration) {
+  const migration = saveSettings();
+  if (migration.ok) settingsNeedMigration = false;
+  else log('迁移旧 serverMode=npx 设置失败:', migration.message || '无法写入设置文件');
 }
 // 启动时清理超过 30 天的旧日志
 function cleanOldLogs(maxAgeDays = 30) {
@@ -867,14 +919,16 @@ function handleSettingsNavigation(event, u, win) {
 }
 
 async function checkServer(urlStr, timeoutMs = 3000) {
+  let timer = null;
   try {
     const ac = new AbortController();
-    const t = setTimeout(() => ac.abort(), timeoutMs);
+    timer = setTimeout(() => ac.abort(), timeoutMs);
     const res = await fetch(urlStr, { signal: ac.signal, redirect: 'follow' });
-    clearTimeout(t);
     return res.status < 500;
   } catch {
     return false;
+  } finally {
+    if (timer) clearTimeout(timer);
   }
 }
 
@@ -918,45 +972,339 @@ function createTrayImage() {
 
 // ---------------- DSH 服务管理 ----------------
 let serverProc = null;
+const DSH_PACKAGE_NAME = '@deepseek-ai/dsh';
+const NPX_MANIFEST_SCHEMA_VERSION = 1;
+const NPX_MANIFEST_PATH = path.join(app.getPath('userData'), 'dsh-runtime-manifest.json');
+let dshRuntimeEnv = { ...process.env };
 
-function startServer() {
-  if (serverProc) return;
-  const isWin = process.platform === 'win32';
-  const cmd = isWin ? 'cmd' : 'sh';
-  const command = effectiveServerCommand(); // 按用户选择的服务模式决定启动命令
-  const args = isWin ? ['/c', command] : ['-lc', command];
-  const label = userSettings.serverMode === 'global' ? '[dsh:global]' : '[dsh:npx]';
+function trimTail(value, max = 2400) {
+  return maskSensitiveText(String(value || '').slice(-max).trim());
+}
+
+function quoteWindowsArg(value) {
+  const text = String(value);
+  if (!/[\s"&|<>^]/.test(text)) return text;
+  return `"${text.replace(/(\\*)"/g, '$1$1\\"').replace(/(\\+)$/g, '$1$1')}"`;
+}
+
+// Node cannot execute .cmd/.bat files with shell:false on Windows. Use the
+// system command interpreter only as a compatibility adapter and quote every
+// controlled argument; user config is tokenized/rejected before it reaches
+// this path.
+function launcherInvocation(launcher, args = []) {
+  const executable = String(launcher || '');
+  if (process.platform === 'win32' && /\.(?:cmd|bat)$/i.test(executable)) {
+    return {
+      file: process.env.ComSpec || 'cmd.exe',
+      args: ['/d', '/s', '/c', [quoteWindowsArg(executable), ...args.map(quoteWindowsArg)].join(' ')]
+    };
+  }
+  return { file: executable, args: [...args] };
+}
+
+function findExecutableOnPath(command) {
+  const candidate = String(command || '').trim();
+  if (!candidate) return '';
+  if (path.isAbsolute(candidate) || candidate.includes(path.sep) || (process.platform === 'win32' && candidate.includes('/'))) {
+    return fs.existsSync(candidate) ? path.resolve(candidate) : '';
+  }
+  const names = process.platform === 'win32'
+    ? [candidate, `${candidate}.cmd`, `${candidate}.exe`, `${candidate}.bat`]
+    : [candidate];
+  const pathValue = process.env.PATH || '';
+  for (const directory of pathValue.split(path.delimiter)) {
+    if (!directory) continue;
+    for (const name of names) {
+      const candidatePath = path.join(directory, name);
+      try {
+        if (fs.statSync(candidatePath).isFile()) return path.resolve(candidatePath);
+      } catch { /* inaccessible PATH entry */ }
+    }
+  }
+  return '';
+}
+
+function spawnObserved(launcher, args, options = {}) {
+  const invocation = launcherInvocation(launcher, args);
+  const child = spawn(invocation.file, invocation.args, {
+    ...options,
+    shell: false,
+    windowsHide: true
+  });
+  child.__dshStderr = '';
+  child.__dshStdout = '';
+  child.__dshError = null;
+  child.__dshExit = null;
+  child.stdout?.on('data', (chunk) => { child.__dshStdout = trimTail(`${child.__dshStdout}${String(chunk)}`); });
+  child.stderr?.on('data', (chunk) => { child.__dshStderr = trimTail(`${child.__dshStderr}${String(chunk)}`); });
+  child.once('error', (error) => { child.__dshError = error; });
+  child.once('exit', (code, signal) => { child.__dshExit = { code, signal: signal || '' }; });
+  return child;
+}
+
+function waitObservedExit(child, timeoutMs = 1200) {
+  if (!child || !isChildProcessRunning(child)) return Promise.resolve(true);
+  const deadline = Date.now() + Math.max(0, timeoutMs);
+  return new Promise((resolve) => {
+    const poll = () => {
+      if (!isChildProcessRunning(child)) return resolve(true);
+      if (Date.now() >= deadline) return resolve(false);
+      setTimeout(poll, 40);
+    };
+    poll();
+  });
+}
+
+async function terminateObservedChild(child, { graceMs = 1200 } = {}) {
+  if (!child || !isChildProcessRunning(child)) return true;
   try {
-    // Unix 下 detached 形成独立进程组，便于退出时整组清理
-    serverProc = spawn(cmd, args, {
+    if (process.platform === 'win32') {
+      await new Promise((resolve) => {
+        let settled = false;
+        let killerTimer = null;
+        const finish = () => {
+          if (settled) return;
+          settled = true;
+          if (killerTimer) clearTimeout(killerTimer);
+          resolve();
+        };
+        let killer;
+        try {
+          killer = spawn('taskkill', ['/pid', String(child.pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' });
+          killer.once('close', finish);
+          killer.once('error', finish);
+          killerTimer = setTimeout(finish, Math.max(1000, graceMs));
+        } catch { finish(); }
+      });
+    } else if (child.pid) {
+      try { process.kill(-child.pid, 'SIGTERM'); } catch { child.kill?.('SIGTERM'); }
+      if (!(await waitObservedExit(child, graceMs)) && isChildProcessRunning(child)) {
+        try { process.kill(-child.pid, 'SIGKILL'); } catch { child.kill?.('SIGKILL'); }
+      }
+    }
+    await waitObservedExit(child, Math.max(200, graceMs));
+  } catch {
+    try { child.kill?.('SIGKILL'); } catch { /* ignore */ }
+  }
+  return !isChildProcessRunning(child);
+}
+
+function waitForChild(child, timeoutMs = 10000) {
+  if (!child) return Promise.resolve({ error: new Error('进程未创建') });
+  if (child.exitCode !== null && child.exitCode !== undefined) {
+    return Promise.resolve({ code: child.exitCode, signal: child.signalCode || '', stderr: child.__dshStderr || '' });
+  }
+  return new Promise((resolve) => {
+    let done = false;
+    let timedOut = false;
+    const timer = setTimeout(() => {
+      if (done) return;
+      timedOut = true;
+      void terminateObservedChild(child).then(() => finish({ error: new Error('验证命令超时') }));
+    }, timeoutMs);
+    const finish = (result) => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      child.removeListener('error', onError);
+      child.removeListener('exit', onExit);
+      resolve({ ...result, stderr: child.__dshStderr || '' });
+    };
+    const onError = (error) => { if (!timedOut) finish({ error }); };
+    const onExit = (code, signal) => { if (!timedOut) finish({ code, signal: signal || '' }); };
+    child.once('error', onError);
+    child.once('exit', onExit);
+  });
+}
+
+async function verifyLauncher(launcher) {
+  const absolute = findExecutableOnPath(launcher) || (path.isAbsolute(String(launcher || '')) ? String(launcher) : '');
+  if (!absolute || !fs.existsSync(absolute)) return { found: false, version: '', launcher: absolute, detail: '找不到启动器' };
+  let child;
+  try {
+    child = spawnObserved(absolute, ['--version'], {
       cwd: config.serverCwd || app.getPath('home'),
       stdio: ['ignore', 'pipe', 'pipe'],
-      windowsHide: true,
-      detached: !isWin,
-      env: { ...process.env }
+      env: dshRuntimeEnv
     });
-    serverProc.stdout.on('data', (d) => log(label, String(d).trim()));
-    serverProc.stderr.on('data', (d) => log(label + ':err', String(d).trim()));
-    serverProc.on('error', (e) => { log(label, '启动失败:', e.message); serverProc = null; });
-    serverProc.on('exit', (code) => { log(label, '进程退出:', code); serverProc = null; });
-    log('已执行启动命令:', command);
-  } catch (e) {
-    log('启动命令 spawn 异常:', e.message);
+  } catch (error) {
+    return { found: false, version: '', launcher: absolute, detail: error.message || String(error) };
+  }
+  const result = await waitForChild(child, 10000);
+  const output = trimTail(`${child.__dshStdout || ''}\n${result.stderr || ''}`, 800);
+  if (result.error || result.code !== 0) {
+    return { found: false, version: '', launcher: absolute, detail: formatChildFailure({
+      code: result.code,
+      signal: result.signal,
+      stderr: output,
+      error: result.error && result.error.message
+    }) };
+  }
+  return { found: true, version: output.split(/\r?\n/).map((line) => line.trim()).find(Boolean) || '', launcher: absolute, detail: '' };
+}
+
+function readNpxManifest() {
+  try {
+    const manifest = JSON.parse(fs.readFileSync(NPX_MANIFEST_PATH, 'utf8'));
+    if (!isValidPinnedRuntimeManifest(manifest, NPX_MANIFEST_SCHEMA_VERSION)) return null;
+    return manifest;
+  } catch {
+    return null;
   }
 }
 
-function killServer() {
-  if (!serverProc) return;
-  try {
-    if (process.platform === 'win32') {
-      spawn('taskkill', ['/pid', String(serverProc.pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' });
-    } else {
-      process.kill(-serverProc.pid, 'SIGTERM'); // 杀整个进程组
-    }
-  } catch (e) {
-    log('停止服务进程时出错:', e.message);
+function resolveNpxLauncher() {
+  const names = process.platform === 'win32' ? ['npx.cmd', 'npx.exe', 'npx'] : ['npx'];
+  for (const name of names) {
+    const resolved = findExecutableOnPath(name);
+    if (resolved) return resolved;
   }
-  serverProc = null;
+  return '';
+}
+
+function parseDshVersion(output) {
+  const matches = String(output || '').match(/\b\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?\b/g);
+  return matches && matches.length ? matches[matches.length - 1] : '';
+}
+
+async function runNpx(args, timeoutMs = 120000) {
+  const launcher = resolveNpxLauncher();
+  if (!launcher) return { error: new Error('PATH 中未找到 npx'), launcher: '' };
+  let child;
+  try {
+    child = spawnObserved(launcher, args, {
+      cwd: config.serverCwd || app.getPath('home'),
+      stdio: ['ignore', 'pipe', 'pipe'],
+      detached: process.platform !== 'win32',
+      env: dshRuntimeEnv
+    });
+  } catch (error) {
+    return { error, launcher };
+  }
+  const result = await waitForChild(child, timeoutMs);
+  return {
+    ...result,
+    launcher,
+    stdout: trimTail(child.__dshStdout || '', 2400),
+    stderr: trimTail(child.__dshStderr || '', 2400)
+  };
+}
+
+async function detectPinnedNpxDsh() {
+  const manifest = readNpxManifest();
+  if (!manifest) return { found: false, version: '', launcher: '', detail: '未找到已缓存的固定 npx 版本' };
+  const result = await runNpx(buildNpxArgs(manifest.pinnedVersion), 30000);
+  const output = `${result.stdout || ''}\n${result.stderr || ''}`;
+  const actualVersions = output.match(/\b\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?\b/g) || [];
+  if (result.error || result.code !== 0 || !actualVersions.includes(manifest.pinnedVersion)) {
+    return { found: false, version: manifest.pinnedVersion, launcher: result.launcher, detail: formatChildFailure({
+      code: result.code,
+      signal: result.signal,
+      stderr: output,
+      error: result.error && result.error.message
+    }) };
+  }
+  return { found: true, version: manifest.pinnedVersion, launcher: result.launcher, npx: true };
+}
+
+async function prepareNpxDsh() {
+  const result = await runNpx(['--yes', '--prefer-offline', '--package', DSH_PACKAGE_NAME, 'dsh', '--version'],
+    Math.max(120000, (Number(config.serverTimeout) || 600) * 1000));
+  const version = parseDshVersion(`${result.stdout || ''}\n${result.stderr || ''}`);
+  if (result.error || result.code !== 0 || !version) {
+    throw new Error(`npx 准备 DSH 失败：${formatChildFailure({
+      code: result.code,
+      signal: result.signal,
+      stderr: `${result.stdout || ''}\n${result.stderr || ''}`,
+      error: result.error && result.error.message
+    })}`);
+  }
+  fs.writeFileSync(NPX_MANIFEST_PATH, JSON.stringify({
+    schemaVersion: NPX_MANIFEST_SCHEMA_VERSION,
+    package: DSH_PACKAGE_NAME,
+    pinnedVersion: version,
+    resolvedAt: new Date().toISOString()
+  }, null, 2));
+  const verified = await detectPinnedNpxDsh();
+  if (!verified.found) throw new Error(`npx 固定版本验证失败：${verified.detail}`);
+  return verified;
+}
+
+function resolveNpmLauncher() {
+  const names = process.platform === 'win32' ? ['npm.cmd', 'npm.exe', 'npm'] : ['npm'];
+  for (const name of names) {
+    const resolved = findExecutableOnPath(name);
+    if (resolved) return resolved;
+  }
+  return '';
+}
+
+async function installGlobalDsh() {
+  const npm = resolveNpmLauncher();
+  if (!npm) throw new Error('PATH 中未找到 npm，无法安装全局 DSH');
+  const child = spawnObserved(npm, ['install', '-g', DSH_PACKAGE_NAME], {
+    cwd: config.serverCwd || app.getPath('home'),
+    stdio: ['ignore', 'pipe', 'pipe'],
+    detached: process.platform !== 'win32',
+    env: dshRuntimeEnv
+  });
+  const result = await waitForChild(child, Math.max(120000, (Number(config.serverTimeout) || 600) * 1000));
+  if (result.error || result.code !== 0) throw new Error(`全局 DSH 安装失败：${formatChildFailure({
+    code: result.code,
+    signal: result.signal,
+    stderr: `${child.__dshStdout || ''}\n${child.__dshStderr || ''}`,
+    error: result.error && result.error.message
+  })}`);
+  const global = await detectGlobalDsh();
+  if (!global.found) throw new Error(`全局 DSH 安装完成但验证失败：${global.detail || 'dsh --version 失败'}`);
+  return global;
+}
+
+function resolveCustomLaunch() {
+  const parsed = parseCommandLine(effectiveServerCommand());
+  if (!parsed.ok) throw new Error(parsed.message || '自定义启动命令无效');
+  const launcher = findExecutableOnPath(parsed.args[0]);
+  if (!launcher) throw new Error(`找不到自定义启动器：${parsed.args[0]}`);
+  return { kind: 'custom', launcher, args: parsed.args.slice(1), command: effectiveServerCommand() };
+}
+
+function startServer(launchSpec) {
+  if (serverProc && isChildProcessRunning(serverProc)) return serverProc;
+  if (!launchSpec || !launchSpec.launcher) throw new Error('未解析出 DSH 启动器');
+  const isWin = process.platform === 'win32';
+  const label = `[dsh:${launchSpec.kind || 'runtime'}]`;
+  const child = spawnObserved(launchSpec.launcher, launchSpec.args || ['web'], {
+    cwd: config.serverCwd || app.getPath('home'),
+    stdio: ['ignore', 'pipe', 'pipe'],
+    detached: !isWin,
+    env: dshRuntimeEnv
+  });
+  child.__dshLaunchSpec = launchSpec;
+  child.stdout?.on('data', (d) => log(label, trimTail(String(d), 4000)));
+  child.stderr?.on('data', (d) => log(`${label}:err`, trimTail(String(d), 4000)));
+  child.once('error', (error) => log(label, '启动失败:', error.message || String(error)));
+  child.once('exit', (code, signal) => {
+    log(label, '进程退出:', code === null ? `signal ${signal || 'unknown'}` : code);
+    if (serverProc === child) serverProc = null;
+  });
+  serverProc = child;
+  log('已执行 DSH 启动器:', launchSpec.launcher, ...(launchSpec.args || ['web']));
+  return child;
+}
+
+async function killServer(proc = serverProc) {
+  if (!proc) return true;
+  const stopped = await terminateObservedChild(proc);
+  if (serverProc === proc) {
+    serverProc = resolveStoppedChildReference(
+      serverProc,
+      proc,
+      stopped,
+      !isChildProcessRunning(proc)
+    );
+  }
+  if (!stopped) log('停止服务进程后仍未确认退出:', proc.pid || 'unknown');
+  return stopped;
 }
 
 // ---------------- 主窗口 ----------------
@@ -1100,9 +1448,239 @@ function createWindow() {
   return win;
 }
 
-// 连接流程：等待页 → 服务就绪 → 进入 DSH
+// 连接流程：等待页 → 解析/启动 DSH → 服务就绪 → 进入 DSH
 let connecting = false;
 let connectingWindow = null;
+let lastConnectionStatus = null;
+let connectionStartedAt = 0;
+let connectionPhaseStartedAt = 0;
+let connectionCurrentPhase = '';
+
+function isExactLoadingDocument(win = mainWindow) {
+  if (!hasLiveWebContents(win)) return false;
+  try { return win.webContents.getURL() === PAGE_URLS.loading; } catch { return false; }
+}
+
+function sendConnectionStatus(status) {
+  lastConnectionStatus = { ...status };
+  // A remote target page must never receive loading IPC. The exact URL check
+  // is repeated at send time as well as in the IPC authorization handler.
+  if (isExactLoadingDocument(mainWindow)) {
+    try { mainWindow.webContents.send('conn-status', lastConnectionStatus); } catch { /* ignore */ }
+  }
+  log('[status]', status.phase, status.text.replace(/\n/g, ' | '), status.detail ? `| ${status.detail.replace(/\n/g, ' | ')}` : '');
+}
+
+function setConnectionPhase(phase, text, options = {}) {
+  const now = Date.now();
+  if (!connectionStartedAt) connectionStartedAt = now;
+  if (connectionCurrentPhase !== phase) {
+    connectionCurrentPhase = phase;
+    connectionPhaseStartedAt = now;
+  }
+  const status = createConnectionStatus({
+    kind: options.kind || (phase === 'error' ? 'error' : (phase === 'ready' ? 'ready' : 'loading')),
+    phase,
+    text: maskSensitiveText(text),
+    detail: maskSensitiveText(options.detail || ''),
+    progress: options.progress,
+    indeterminate: options.indeterminate,
+    startedAt: connectionStartedAt,
+    phaseStartedAt: connectionPhaseStartedAt,
+    elapsedMs: getPhaseElapsedMs({ phaseStartedAt: connectionPhaseStartedAt }, now),
+    timeoutMs: options.timeoutMs || (Number(config.serverTimeout) || 600) * 1000
+  });
+  sendConnectionStatus(status);
+  return status;
+}
+
+function observeChildExit(child) {
+  if (!child) return Promise.resolve({ error: new Error('进程未创建') });
+  if (child.exitCode !== null && child.exitCode !== undefined) {
+    return Promise.resolve({ code: child.exitCode, signal: child.signalCode || '', stderr: child.__dshStderr || '' });
+  }
+  let cleanup = () => {};
+  const promise = new Promise((resolve) => {
+    let done = false;
+    const finish = (result) => {
+      if (done) return;
+      done = true;
+      cleanup();
+      resolve({ ...result, stderr: child.__dshStderr || '' });
+    };
+    const onError = (error) => finish({ error });
+    const onExit = (code, signal) => finish({ code, signal: signal || '' });
+    cleanup = () => {
+      child.removeListener('error', onError);
+      child.removeListener('exit', onExit);
+    };
+    child.once('error', onError);
+    child.once('exit', onExit);
+  });
+  promise.cleanup = cleanup;
+  return promise;
+}
+
+function makeChildExitError(result) {
+  const error = new Error(`DSH 启动进程在就绪前退出：${formatChildFailure({
+    code: result && result.code,
+    signal: result && result.signal,
+    stderr: result && result.stderr,
+    error: result && result.error && result.error.message
+  })}`);
+  error.code = result && result.code;
+  error.signal = result && result.signal;
+  error.stderr = result && result.stderr;
+  return error;
+}
+
+async function waitForServerReady(url, child, timeoutMs, onTick) {
+  const started = Date.now();
+  const timeout = Math.max(1000, Number(timeoutMs) || 600000);
+  const deadline = started + timeout;
+  const exitPromise = observeChildExit(child);
+  try {
+    while (Date.now() < deadline && !app.isQuitting) {
+      const remaining = Math.max(100, Math.min(1500, deadline - Date.now()));
+      const check = checkServer(url, remaining);
+      const result = await Promise.race([
+        check.then((ok) => ({ type: 'probe', ok })),
+        exitPromise.then((exit) => ({ type: 'exit', exit })),
+        sleep(Math.min(250, remaining)).then(() => ({ type: 'tick' }))
+      ]);
+      if (result.type === 'exit') throw makeChildExitError(result.exit);
+      if (result.type === 'probe' && result.ok) {
+        // A probe response and child exit can land in the same turn. Yield
+        // once, then inspect the observed child state before declaring ready.
+        await new Promise((resolve) => setImmediate(resolve));
+        if (child && (child.__dshError || child.__dshExit || !isChildProcessRunning(child))) {
+          const observed = child.__dshExit || { error: child.__dshError || new Error('启动进程已退出') };
+          throw makeChildExitError({ ...observed, stderr: child.__dshStderr || '' });
+        }
+        return true;
+      }
+      const elapsed = Date.now() - started;
+      if (typeof onTick === 'function') onTick(elapsed, timeout);
+    }
+    if (app.isQuitting) return false;
+    const timeoutError = new Error(`等待 DSH 服务就绪超时（${Math.round(timeout / 1000)} 秒）`);
+    timeoutError.timeout = true;
+    throw timeoutError;
+  } finally {
+    if (typeof exitPromise.cleanup === 'function') exitPromise.cleanup();
+  }
+}
+
+let runtimeChoiceWaiter = null;
+
+function waitForRuntimeChoice(reason = '') {
+  if (runtimeChoiceWaiter) return runtimeChoiceWaiter.promise;
+  setConnectionPhase('choose-runtime', '请选择 DSH 运行方式', {
+    detail: reason === 'global-missing'
+      ? '全局 dsh 当前不可用；可安装到全局或下载到当前用户缓存。'
+      : reason === 'npx-missing'
+        ? '尚未准备固定 npx 版本；可继续下载到缓存，或安装全局 dsh。'
+        : '没有可复用的 DSH 运行时。请选择一次后，应用会记住当前形式。',
+    indeterminate: true
+  });
+  let resolveChoice;
+  const promise = new Promise((resolve) => { resolveChoice = resolve; });
+  runtimeChoiceWaiter = { promise, resolve: resolveChoice };
+  return promise;
+}
+
+async function prepareChosenRuntime(choice, report) {
+  if (choice === 'global') {
+    report('install-global', '正在安装全局 DSH…', { indeterminate: true });
+    const global = await installGlobalDsh();
+    persistRuntimePreference('global');
+    return { kind: 'global', launcher: global.launcher, args: ['web'], version: global.version };
+  }
+  if (choice === 'npx') {
+    report('prepare-npx', '正在准备固定 npx 版本…', { indeterminate: true });
+    const npx = await prepareNpxDsh();
+    persistRuntimePreference('npx');
+    return { kind: 'npx', launcher: npx.launcher, args: buildNpxArgs(npx.version, ['dsh', 'web']), version: npx.version };
+  }
+  throw new Error('运行时选择无效');
+}
+
+async function resolveServerRuntime(report) {
+  const mode = normalizeServerMode(userSettings.serverMode);
+  const explicit = isExplicitServerCommand(config.serverCommand, DEFAULT_CONFIG.serverCommand);
+  // A non-legacy config command is an intentional local override in auto. The
+  // old shipped npx default is specifically ignored so the chooser can pick
+  // a safe, fixed runtime instead.
+  if (explicit && mode === 'auto') {
+    report('launch-custom', '正在验证自定义 DSH 启动命令…');
+    const custom = resolveCustomLaunch();
+    const verified = await verifyLauncher(custom.launcher);
+    if (!verified.found) throw new Error(`自定义 DSH 启动器不可用：${verified.detail}`);
+    return custom;
+  }
+
+  const detected = {};
+  let probedWithoutPreference = false;
+  if (mode === 'auto' && !runtimePreference) {
+    // An existing valid pinned manifest is itself an established app-local
+    // form, so it wins before probing global dsh when no preference exists.
+    report('detect-managed', '正在检查应用缓存中的固定 npx 版本…');
+    detected.npx = await detectPinnedNpxDsh();
+    report('detect-global', '正在验证全局 DSH…');
+    detected.global = await detectGlobalDsh();
+    probedWithoutPreference = true;
+    const noPreferenceSelection = selectRuntimeStrategy({
+      mode: 'auto',
+      npxUsable: detected.npx.found,
+      globalUsable: detected.global.found
+    });
+    if (noPreferenceSelection.kind === 'npx') {
+      persistRuntimePreference('npx');
+      return { kind: 'npx', launcher: detected.npx.launcher, args: buildNpxArgs(detected.npx.version, ['dsh', 'web']), version: detected.npx.version };
+    }
+    if (noPreferenceSelection.kind === 'global') {
+      persistRuntimePreference('global');
+      return { kind: 'global', launcher: detected.global.launcher, args: ['web'], version: detected.global.version };
+    }
+  }
+  const order = probedWithoutPreference ? [] : (mode === 'npx'
+    ? ['npx']
+    : mode === 'global'
+      ? ['global']
+      : (runtimePreference === 'global' ? ['global', 'npx'] : ['npx', 'global']));
+  for (const kind of order) {
+    if (kind === 'npx') {
+      report('detect-managed', '正在检查应用缓存中的固定 npx 版本…');
+      detected.npx = await detectPinnedNpxDsh();
+      if (detected.npx.found) {
+        if (mode === 'auto') persistRuntimePreference('npx');
+      return { kind: 'npx', launcher: detected.npx.launcher, args: buildNpxArgs(detected.npx.version, ['dsh', 'web']), version: detected.npx.version };
+      }
+    } else {
+      report('detect-global', '正在验证全局 DSH…');
+      detected.global = await detectGlobalDsh();
+      if (detected.global.found) {
+        if (mode === 'auto') persistRuntimePreference('global');
+        return { kind: 'global', launcher: detected.global.launcher, args: ['web'], version: detected.global.version };
+      }
+    }
+  }
+
+  // No runtime is installed implicitly. The loading page owns this decision
+  // and sends one exact-frame IPC choice; duplicate clicks are ignored.
+  for (;;) {
+    const choice = await waitForRuntimeChoice(
+      mode === 'global' ? 'global-missing' : mode === 'npx' ? 'npx-missing' : 'no-runtime'
+    );
+    try {
+      return await prepareChosenRuntime(choice, report);
+    } catch (error) {
+      setConnectionPhase('error', 'DSH 运行时准备失败', { detail: error.message || String(error) });
+      // Let the user choose again; no implicit retry or network loop.
+    }
+  }
+}
+
 async function loadWithConnectFlow() {
   // 互斥：连接进行中忽略重复触发（如轮询等待期间多次点击「重试连接」）
   if (connecting) {
@@ -1110,9 +1688,6 @@ async function loadWithConnectFlow() {
       log('连接流程已在进行中，忽略本次请求');
       return;
     }
-    // A previous window may have been closed while its readiness probe was
-    // still unwinding. Let that flow release the lock before starting the new
-    // window's flow, instead of leaving the replacement blank.
     while (connecting && !app.isQuitting) await sleep(50);
     if (app.isQuitting) return;
     return loadWithConnectFlow();
@@ -1120,43 +1695,75 @@ async function loadWithConnectFlow() {
   connecting = true;
   const win = mainWindow;
   connectingWindow = win;
+  connectionStartedAt = Date.now();
+  connectionPhaseStartedAt = connectionStartedAt;
+  connectionCurrentPhase = '';
   try {
     if (!isLiveHandle(win) || mainWindow !== win) return;
     await loadInternalLoadingPage(win);
-    sendStatus('checking', '正在连接 DS Harness…');
-
+    setConnectionPhase('probe', '正在探测 DS Harness…');
     let ok = await checkServer(config.targetUrl);
-
+    let child = null;
     if (!ok && config.autoStartServer && isLocalUrl(config.targetUrl)) {
-      sendStatus('starting', '正在启动 DS Harness 服务…\n首次运行需要下载依赖，可能需要几分钟，请耐心等待');
-      startServer();
-      const deadline = Date.now() + (Number(config.serverTimeout) || 600) * 1000;
-      while (Date.now() < deadline && !app.isQuitting && isLiveHandle(win) && mainWindow === win) {
-        await sleep(2000);
-        ok = await checkServer(config.targetUrl);
-        if (ok) break;
+      let runtime;
+      try {
+        setConnectionPhase('detect-proxy', '正在检测网络代理…', { indeterminate: true });
+        try {
+          const proxyResult = await ensureProxy();
+          dshRuntimeEnv = buildProxyEnvironment(proxyResult && proxyResult.proxy, process.env);
+          if (proxyResult && proxyResult.proxy) {
+            setConnectionPhase('detect-proxy', '已应用网络代理', {
+              detail: `来源：${proxyResult.source || proxyResult.mode || '自动检测'}`
+            });
+          }
+        } catch (proxyError) {
+          // A failed probe must not deadlock startup. Fall back to the
+          // inherited environment and surface the reason in the detail line.
+          dshRuntimeEnv = { ...process.env };
+          setConnectionPhase('detect-proxy', '代理检测失败，尝试直连', {
+            detail: trimTail(proxyError && proxyError.message ? proxyError.message : String(proxyError))
+          });
+        }
+        runtime = await resolveServerRuntime((phase, text, options) => setConnectionPhase(phase, text, options));
+        const launchPhase = runtime.kind === 'global'
+          ? 'launch-global'
+          : runtime.kind === 'npx'
+            ? 'launch-npx'
+            : runtime.kind === 'custom' ? 'launch-custom' : 'launch-managed';
+        setConnectionPhase(launchPhase, '正在启动 DSH 服务…', { detail: runtime.version ? `版本 ${runtime.version}` : '' });
+        child = startServer(runtime);
+        const timeoutMs = Math.max(1000, (Number(config.serverTimeout) || 600) * 1000);
+        setConnectionPhase('wait-ready', '正在等待 DSH 服务就绪…', { timeoutMs });
+        ok = await waitForServerReady(config.targetUrl, child, timeoutMs, (elapsed, timeout) => {
+          const progress = connectionPhaseProgress('wait-ready', elapsed, timeout);
+          setConnectionPhase('wait-ready', '正在等待 DSH 服务就绪…', { progress, timeoutMs: timeout });
+        });
+      } catch (error) {
+        if (child) await killServer(child);
+        const detail = error && error.stderr ? trimTail(error.stderr) : '';
+        const text = error && error.timeout
+          ? `DSH 服务在 ${Math.round((Number(config.serverTimeout) || 600))} 秒内未就绪`
+          : (error && error.message ? error.message : String(error));
+        setConnectionPhase('error', text, {
+          detail: detail || '请检查日志、配置文件与 DSH 输出；~/.dsh 中的配置错误不会被应用修改。'
+        });
+        return;
       }
     }
 
-    // 等待期间窗口可能已被关闭（macOS 关窗不退出）
     if (!isLiveHandle(win) || mainWindow !== win) return;
-
     if (ok) {
-      sendStatus('ready', '连接成功，正在进入…');
+      setConnectionPhase('ready', '连接成功，正在进入…', { progress: 100, indeterminate: false });
       await win.loadURL(config.targetUrl).catch((err) => {
         log('loadURL 失败:', err.message);
-        if (isLiveHandle(win) && mainWindow === win) sendStatus('error', '页面加载失败：' + err.message);
+        if (isLiveHandle(win) && mainWindow === win) {
+          setConnectionPhase('error', '页面加载失败：' + err.message, { detail: err.stack || '' });
+        }
       });
     } else {
-      sendStatus(
-        'error',
-        `无法连接 ${config.targetUrl}\n\n` +
-          `常见原因：\n` +
-          `1) DSH 服务未启动或仍在下载依赖\n` +
-          `2) 服务实际端口与配置不一致（DSH 默认 3080，以终端输出为准）\n` +
-          `3) 远程部署地址不可达\n\n` +
-          `可修改配置文件后点击「重试连接」。`
-      );
+      setConnectionPhase('error', `无法连接 ${config.targetUrl}`, {
+        detail: '目标服务未就绪；可检查端口、代理和 DSH 日志后重试。'
+      });
     }
   } finally {
     connecting = false;
@@ -1164,11 +1771,11 @@ async function loadWithConnectFlow() {
   }
 }
 
+// Backward-compatible internal call shape used by crash recovery. All new
+// loading UI consumers receive the full structured snapshot above.
 function sendStatus(kind, text) {
-  if (hasLiveWebContents(mainWindow)) {
-    try { mainWindow.webContents.send('conn-status', { kind, text }); } catch { /* ignore */ }
-  }
-  log('[status]', kind, text.replace(/\n/g, ' | '));
+  const phase = kind === 'checking' ? 'probe' : kind === 'starting' ? 'launch-managed' : kind;
+  setConnectionPhase(phase, text, { kind: kind === 'error' ? 'error' : 'loading' });
 }
 
 // ---------------- 菜单 / 托盘 ----------------
@@ -1377,30 +1984,26 @@ function openSettingsWindow() {
   });
 }
 
-// 探测全局安装的 dsh（跑 dsh --version）
+// 探测全局安装的 dsh。先解析 PATH 得到绝对 launcher，再以 --version
+// 验证，避免把命令交给 shell 或把“存在但不可执行”的残留误判为可用。
 async function detectGlobalDsh() {
-  const isWin = process.platform === 'win32';
-  return new Promise((resolve) => {
-    const proc = spawn(isWin ? 'cmd' : 'sh', isWin ? ['/c', 'dsh --version'] : ['-lc', 'dsh --version'], {
-      windowsHide: true,
-      timeout: 10000
-    });
-    let out = '';
-    proc.stdout?.on('data', (d) => { out += String(d); });
-    proc.stderr?.on('data', (d) => { out += String(d); });
-    proc.on('error', () => resolve({ found: false, version: '' }));
-    proc.on('close', (code) => resolve({ found: code === 0, version: out.trim().split('\n')[0] || '' }));
-  });
+  const launcher = findExecutableOnPath('dsh');
+  if (!launcher) return { found: false, version: '', launcher: '', detail: 'PATH 中未找到 dsh' };
+  const verified = await verifyLauncher(launcher);
+  return { ...verified, global: true, launcher };
 }
 
-// 全局更新 DSH：npm install -g @deepseek-ai/dsh@latest，输出流式回传给设置窗口
+// 全局更新 DSH；使用已解析的 npm launcher 与专用代理环境，不经 shell。
 function updateGlobalDsh(onData, onDone) {
   if (dshUpdating || isChildProcessRunning(dshUpdateProc)) {
     onDone(false, 'DSH 更新进行中');
     return null;
   }
-  const isWin = process.platform === 'win32';
-  const cmdText = 'npm install -g @deepseek-ai/dsh@latest';
+  const npm = resolveNpmLauncher();
+  if (!npm) {
+    onDone(false, 'PATH 中未找到 npm');
+    return null;
+  }
   dshUpdating = true;
   let proc = null;
   const complete = createOnceCompletion((ok, message) => {
@@ -1411,16 +2014,14 @@ function updateGlobalDsh(onData, onDone) {
   });
   dshUpdateCompletion = complete;
   try {
-    proc = spawn(isWin ? 'cmd' : 'sh', isWin ? ['/c', cmdText] : ['-lc', cmdText], {
+    proc = spawnObserved(npm, ['install', '-g', DSH_PACKAGE_NAME], {
       cwd: app.getPath('home'),
-      windowsHide: true,
-      // Keep the npm shell in its own group on Unix so shutdown can terminate
-      // npm and its descendants together.
-      detached: !isWin
+      detached: process.platform !== 'win32',
+      env: dshRuntimeEnv
     });
     dshUpdateProc = proc;
-    proc.stdout?.on('data', (d) => onData(String(d)));
-    proc.stderr?.on('data', (d) => onData(String(d)));
+    proc.stdout?.on('data', (d) => onData(maskSensitiveText(String(d))));
+    proc.stderr?.on('data', (d) => onData(maskSensitiveText(String(d))));
     proc.once('error', (e) => complete(false, e && e.message ? e.message : String(e)));
     proc.once('close', (code) => complete(code === 0, `退出码 ${code}`));
   } catch (error) {
@@ -1434,7 +2035,7 @@ function isDshUpdateRunning() {
   return dshUpdating || isChildProcessRunning(dshUpdateProc);
 }
 
-function stopGlobalDshUpdate(reason = '应用正在退出') {
+async function stopGlobalDshUpdate(reason = '应用正在退出') {
   const proc = dshUpdateProc;
   const complete = dshUpdateCompletion;
   // Complete first so renderer/UI state and the global guard are released even
@@ -1443,29 +2044,38 @@ function stopGlobalDshUpdate(reason = '应用正在退出') {
   dshUpdateProc = null;
   dshUpdateCompletion = null;
   dshUpdating = false;
-  if (!proc || !isChildProcessRunning(proc)) return;
+  if (!proc || !isChildProcessRunning(proc)) return true;
   try {
-    if (isWin32()) {
-      spawn('taskkill', ['/pid', String(proc.pid), '/T', '/F'], {
-        windowsHide: true,
-        stdio: 'ignore'
-      });
-    } else if (typeof proc.kill === 'function') {
-      process.kill(-proc.pid, 'SIGTERM');
-    }
+    return await terminateObservedChild(proc);
   } catch (error) {
     log('停止 DSH 更新进程时出错:', error && error.message ? error.message : String(error));
+    return false;
   }
-}
-
-function isWin32() {
-  return process.platform === 'win32';
 }
 
 // ---------------- IPC ----------------
 ipcMain.handle('retry-connect', (e) => {
   requireAuthorizedFrame(e, 'main');
   return loadWithConnectFlow();
+});
+ipcMain.handle('loading:subscribe', (e) => {
+  requireAuthorizedFrame(e, 'main');
+  // Replay only to the exact loading frame that registered. Future sends are
+  // likewise gated by isExactLoadingDocument(), so a target page never sees
+  // connection state even if it reuses the BrowserWindow.
+  if (lastConnectionStatus && isExactLoadingDocument(mainWindow)) {
+    try { mainWindow.webContents.send('conn-status', lastConnectionStatus); } catch { /* ignore */ }
+  }
+  return { ok: true };
+});
+ipcMain.handle('connection:choose-runtime', (e, choice) => {
+  requireAuthorizedFrame(e, 'main');
+  if (choice !== 'global' && choice !== 'npx') return { ok: false, message: '运行时选择无效' };
+  if (!runtimeChoiceWaiter) return { ok: false, message: '当前没有等待中的运行时选择' };
+  const waiter = runtimeChoiceWaiter;
+  runtimeChoiceWaiter = null;
+  try { waiter.resolve(choice); } catch { /* ignore */ }
+  return { ok: true, choice };
 });
 ipcMain.handle('open-config-folder', (e) => {
   requireAuthorizedFrame(e, 'main');
@@ -1482,6 +2092,7 @@ ipcMain.handle('settings:get', (e) => {
   return {
     ok: true,
     settings: { ...userSettings },
+    runtimePreference,
     loginItemActual: getLoginItemStatus(),
     closeToTrayLegacy: config.closeToTray // 兼容提示：config.json 的旧字段已由设置界面取代
   };
@@ -1492,18 +2103,26 @@ ipcMain.handle('settings:set', async (e, patch) => {
   if (!validation.ok) return validation;
 
   const prevMode = userSettings.serverMode;
+  const previousPreference = runtimePreference;
   const hasProxyPatch = Object.prototype.hasOwnProperty.call(validation.patch, 'proxy');
   const prevProxy = userSettings.proxy;
   const previousSettings = userSettings;
   userSettings = { ...userSettings, ...validation.patch };
+  if (Object.prototype.hasOwnProperty.call(validation.patch, 'serverMode')) {
+    runtimePreference = validation.patch.serverMode === 'global' || validation.patch.serverMode === 'npx'
+      ? validation.patch.serverMode
+      : '';
+  }
   const persisted = saveSettings();
   if (!persisted.ok) {
     userSettings = previousSettings;
+    runtimePreference = previousPreference;
     return { ok: false, message: `保存设置失败：${persisted.message || '无法写入设置文件'}` };
   }
   const loginItemResult = applyLoginItem();
   if (Object.prototype.hasOwnProperty.call(validation.patch, 'loginItem') && !loginItemResult.ok) {
     userSettings = previousSettings;
+    runtimePreference = previousPreference;
     const rollback = saveSettings();
     return {
       ok: false,
@@ -1547,12 +2166,20 @@ ipcMain.handle('dsh:detect', (e) => {
   requireAuthorizedFrame(e, 'settings');
   return detectGlobalDsh();
 });
-ipcMain.handle('dsh:update:start', (e) => {
+ipcMain.handle('dsh:update:start', async (e) => {
   requireAuthorizedFrame(e, 'settings');
   const lock = getUpdateOperationLock('dsh');
   if (!lock.ok) return { started: false, message: lock.message, retryable: !!lock.retryable };
   if (app.isQuitting) {
     return { started: false, message: '应用更新正在安装或应用正在退出' };
+  }
+
+  try {
+    const proxyResult = await ensureProxy();
+    dshRuntimeEnv = buildProxyEnvironment(proxyResult && proxyResult.proxy, process.env);
+  } catch (proxyError) {
+    dshRuntimeEnv = { ...process.env };
+    log('DSH 更新代理检测失败，回退直连:', maskSensitiveText(proxyError && proxyError.message ? proxyError.message : String(proxyError)));
   }
 
   const win = settingsWindow;
@@ -1618,7 +2245,7 @@ ipcMain.handle('app-update:download', async (e) => {
     finishAppUpdateOperation();
   }
 });
-ipcMain.handle('app-update:install', (e) => {
+ipcMain.handle('app-update:install', async (e) => {
   requireAuthorizedFrame(e, 'settings');
   const capability = getUpdateCapability();
   if (!capability.updateSupported) return { ok: false, ...capability, message: capability.updateReason };
@@ -1640,7 +2267,7 @@ ipcMain.handle('app-update:install', (e) => {
     );
   }
   if (!appUpdateDownloaded) return { ok: false, ...capability, message: '更新尚未下载完成' };
-  const result = startDownloadedUpdateInstall(capability);
+  const result = await startDownloadedUpdateInstall(capability);
   if (!result.ok) sendUpdateErrorIfNeeded(result);
   return result;
 });
@@ -1654,6 +2281,100 @@ ipcMain.handle('proxy:detect', async (e, force) => {
 });
 
 // ---------------- 生命周期 ----------------
+let quitCleanupPromise = null;
+let quitCleanupFinished = false;
+let quitCleanupFailed = false;
+let quitCleanupServerRef = null;
+let quitCleanupUpdateRef = null;
+
+function hasActiveQuitChildren() {
+  return isDshUpdateRunning()
+    || [serverProc, quitCleanupServerRef, quitCleanupUpdateRef]
+      .some((proc) => isChildProcessRunning(proc));
+}
+
+function beginQuitCleanup() {
+  if (quitCleanupPromise) return quitCleanupPromise;
+  const serverRef = serverProc;
+  const updateRef = dshUpdateProc;
+  quitCleanupServerRef = serverRef;
+  quitCleanupUpdateRef = updateRef;
+  quitCleanupFailed = false;
+
+  const forceStop = async (proc, label) => {
+    if (!proc || !isChildProcessRunning(proc)) return true;
+    try {
+      return await terminateObservedChild(proc);
+    } catch (error) {
+      log(`强制停止${label}失败:`, maskSensitiveText(error && error.message ? error.message : String(error)));
+      return false;
+    }
+  };
+
+  const cleanup = (async () => {
+    const [updateStopped, serverStopped] = await Promise.all([
+      Promise.resolve().then(() => stopGlobalDshUpdate()).catch((error) => {
+        log('停止 DSH 更新进程失败:', maskSensitiveText(error && error.message ? error.message : String(error)));
+        return false;
+      }),
+      Promise.resolve().then(() => killServer(serverRef)).catch((error) => {
+        log('停止服务进程失败:', maskSensitiveText(error && error.message ? error.message : String(error)));
+        return false;
+      })
+    ]);
+
+    let updateOk = updateStopped === true && !isChildProcessRunning(updateRef);
+    let serverOk = serverStopped === true && !isChildProcessRunning(serverRef);
+    // A false result gets one separate, bounded tree termination using the
+    // original references. Never report success until liveness is observed.
+    if (!updateOk) updateOk = await forceStop(updateRef, 'DSH 更新进程');
+    if (!serverOk) serverOk = await forceStop(serverRef, '服务进程');
+
+    const result = evaluateQuitCleanup({
+      stopUpdateOk: updateOk,
+      stopServerOk: serverOk,
+      updateAlive: isChildProcessRunning(updateRef),
+      serverAlive: isChildProcessRunning(serverRef)
+    });
+    if (!result.ok) {
+      if (isChildProcessRunning(updateRef)) dshUpdateProc = updateRef;
+      if (isChildProcessRunning(serverRef)) serverProc = serverRef;
+      log('退出清理失败:', maskSensitiveText(result.message));
+      return false;
+    }
+    return true;
+  })();
+
+  quitCleanupPromise = cleanup.then((ok) => {
+    quitCleanupFinished = ok === true;
+    quitCleanupFailed = !quitCleanupFinished;
+    // The work promise is settled before this callback clears the gate. A
+    // second before-quit event during the callback therefore still sees the
+    // confirmed finished flag, while an in-flight cleanup remains blocked.
+    quitCleanupPromise = null;
+    if (quitCleanupFinished) {
+      quitCleanupServerRef = null;
+      quitCleanupUpdateRef = null;
+      try { app.quit(); } catch (error) {
+        log('清理后退出应用失败:', maskSensitiveText(error && error.message ? error.message : String(error)));
+      }
+    } else {
+      // Explicit final strategy: leave the app open so the user can retry;
+      // never recurse into app.quit after an unconfirmed termination.
+      app.isQuitting = false;
+    }
+    return quitCleanupFinished;
+  }, (error) => {
+    quitCleanupFinished = false;
+    quitCleanupFailed = true;
+    quitCleanupPromise = null;
+    app.isQuitting = false;
+    log('退出清理子进程失败:', maskSensitiveText(error && error.message ? error.message : String(error)));
+    return false;
+  });
+  return quitCleanupPromise;
+}
+
 const gotLock = app.requestSingleInstanceLock();
 if (!gotLock) {
   app.quit();
@@ -1684,14 +2405,22 @@ if (!gotLock) {
     });
   });
 
-  app.on('before-quit', () => {
+  app.on('before-quit', (event) => {
     app.isQuitting = true;
-    stopGlobalDshUpdate();
+    const gate = shouldDeferQuit({
+      cleanupInFlight: !!quitCleanupPromise,
+      cleanupFinished: quitCleanupFinished,
+      hasActiveChildren: hasActiveQuitChildren() || quitCleanupFailed
+    });
+    if (gate.prevent) {
+      event.preventDefault();
+      void beginQuitCleanup();
+      return;
+    }
     destroyTray();
   });
 
   app.on('will-quit', () => {
-    stopGlobalDshUpdate();
     destroyTray();
   });
 
@@ -1700,9 +2429,6 @@ if (!gotLock) {
   });
 
   app.on('quit', () => {
-    stopGlobalDshUpdate();
     destroyTray();
-    // 退出桌面壳时停止由它拉起的 DSH 服务（整进程组）
-    killServer();
   });
 }
