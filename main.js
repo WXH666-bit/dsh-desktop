@@ -1241,7 +1241,7 @@ function findExecutableOnPath(command) {
     return fs.existsSync(candidate) ? path.resolve(candidate) : '';
   }
   const names = process.platform === 'win32'
-    ? [candidate, `${candidate}.cmd`, `${candidate}.exe`, `${candidate}.bat`]
+    ? [`${candidate}.cmd`, `${candidate}.exe`, `${candidate}.bat`, candidate]
     : [candidate];
   const pathValue = process.env.PATH || '';
   for (const directory of pathValue.split(path.delimiter)) {
