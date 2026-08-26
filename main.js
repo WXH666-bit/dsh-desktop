@@ -2,7 +2,7 @@
  * DS Harness Desktop — 桌面壳主进程
  *
  * 原理：Electron 内嵌 Chromium 渲染 DSH Web UI（默认 http://127.0.0.1:3080）。
- * 若目标是本机地址且服务未启动，可选自动执行 `npx @deepseek-ai/dsh web`
+ * 若目标是本机地址且服务未启动，可选自动执行 `npx @deepseek-ai/dsh web --no-open`
  * 拉起服务，等待就绪后再进入主界面；远程部署时直接填服务器地址即可。
  */
 const {
@@ -13,6 +13,7 @@ const {
   shell,
   dialog,
   nativeImage,
+  nativeTheme,
   clipboard,
   ipcMain,
   screen,
@@ -35,6 +36,10 @@ const {
   parseCommandLine,
   buildNpxArgs,
   buildNpxLatestArgs,
+  buildDshWebArgs,
+  buildNpxDshWebArgs,
+  parseDshThemePreference,
+  resolveDshNativeThemeSource,
   isValidPinnedRuntimeManifest,
   selectDshUpdateTarget,
   selectRuntimeStrategy,
@@ -77,7 +82,7 @@ const ELECTRON_UPDATER_VERSION = (() => {
 const DEFAULT_CONFIG = {
   targetUrl: 'http://127.0.0.1:3080',            // DSH Web UI 地址（本地默认 3080；远程部署填服务器地址）
   autoStartServer: true,                          // 目标为本机地址且未就绪时，自动执行 serverCommand
-  serverCommand: 'npx -y @deepseek-ai/dsh web',   // 拉起 DSH 服务的命令
+  serverCommand: 'npx -y @deepseek-ai/dsh web --no-open', // 拉起 DSH 服务且不打开系统浏览器
   serverCwd: '',                                  // 服务工作目录（默认用户主目录）
   serverTimeout: 600,                             // 等待服务就绪的上限（秒）；首次 npx 拉包可能较久
   windowTitle: 'DS Harness',
@@ -1037,6 +1042,16 @@ function isHttpUrl(u) {
   }
 }
 
+function isTargetPageUrl(u) {
+  try {
+    const candidate = new URL(u);
+    const target = new URL(config.targetUrl);
+    return isHttpUrl(u) && candidate.origin === target.origin;
+  } catch {
+    return false;
+  }
+}
+
 // A target page must never be able to navigate itself back to loading.html.
 // The only exception is the short scope opened by loadInternalLoadingPage()
 // for an application-owned loadFile() call.  The scope is one-shot and is
@@ -1101,14 +1116,8 @@ function isMainPageNavigationAllowed(u, win) {
     // 30x it may still report loading.html and would otherwise bless it.
     return consumeInternalLoadingNavigation(win, u);
   }
-  try {
-    const candidate = new URL(u);
-    const target = new URL(config.targetUrl);
-    // 目标页可以在自己的 origin 内导航（例如 DSH 的 SPA 路由），但不能离开该 origin。
-    return isHttpUrl(u) && candidate.origin === target.origin;
-  } catch {
-    return false;
-  }
+  // 目标页可以在自己的 origin 内导航（例如 DSH 的 SPA 路由），但不能离开该 origin。
+  return isTargetPageUrl(u);
 }
 
 function isTopLevelNavigation(event, win) {
@@ -1611,9 +1620,10 @@ function startServer(launchSpec) {
   if (app.isQuitting) throw new Error('应用正在退出');
   if (serverProc && isChildProcessRunning(serverProc)) return serverProc;
   if (!launchSpec || !launchSpec.launcher) throw new Error('未解析出 DSH 启动器');
+  const launchArgs = Array.isArray(launchSpec.args) ? launchSpec.args : buildDshWebArgs();
   const isWin = process.platform === 'win32';
   const label = `[dsh:${launchSpec.kind || 'runtime'}]`;
-  const child = spawnObserved(launchSpec.launcher, launchSpec.args || ['web'], {
+  const child = spawnObserved(launchSpec.launcher, launchArgs, {
     cwd: config.serverCwd || app.getPath('home'),
     stdio: ['ignore', 'pipe', 'pipe'],
     detached: !isWin,
@@ -1628,7 +1638,7 @@ function startServer(launchSpec) {
     if (serverProc === child) serverProc = null;
   });
   serverProc = child;
-  log('已执行 DSH 启动器:', launchSpec.launcher, ...(launchSpec.args || ['web']));
+  log('已执行 DSH 启动器:', launchSpec.launcher, ...launchArgs);
   return child;
 }
 
@@ -1650,6 +1660,89 @@ async function killServer(proc = serverProc) {
 // ---------------- 主窗口 ----------------
 let mainWindow = null;
 let tray = null;
+
+function resolveDshThemeSettingsPath() {
+  const configuredHome = String(process.env.DSH_HOME || '').trim();
+  if (!configuredHome) return path.join(app.getPath('home'), '.dsh', 'settings.yaml');
+  let expanded = configuredHome;
+  if (configuredHome === '~') expanded = app.getPath('home');
+  else if (/^~[\\/]/.test(configuredHome)) expanded = path.join(app.getPath('home'), configuredHome.slice(2));
+  return path.join(path.resolve(expanded), 'settings.yaml');
+}
+
+const DSH_THEME_SETTINGS_PATH = resolveDshThemeSettingsPath();
+let dshThemeSettingsWatchPath = '';
+
+function readLocalDshThemePreference() {
+  if (!isLocalUrl(config.targetUrl)) return '';
+  try {
+    return parseDshThemePreference(fs.readFileSync(DSH_THEME_SETTINGS_PATH, 'utf8'));
+  } catch {
+    return '';
+  }
+}
+
+function applyNativeThemeSource(source) {
+  if (source !== 'light' && source !== 'dark' && source !== 'system') return false;
+  try {
+    if (nativeTheme.themeSource !== source) nativeTheme.themeSource = source;
+    return true;
+  } catch (error) {
+    log('同步原生标题栏主题失败:', error && error.message ? error.message : String(error));
+    return false;
+  }
+}
+
+function initializeDshNativeTheme() {
+  const preference = readLocalDshThemePreference();
+  return applyNativeThemeSource(resolveDshNativeThemeSource({ preference, fallback: 'dark' }));
+}
+
+function syncNativeThemeFromDshPage(pageScheme) {
+  const preference = readLocalDshThemePreference();
+  return applyNativeThemeSource(resolveDshNativeThemeSource({
+    preference,
+    pageScheme,
+    fallback: nativeTheme.themeSource || 'dark'
+  }));
+}
+
+function syncNativeThemeFromDshSettings() {
+  const preference = readLocalDshThemePreference();
+  if (!preference) return false;
+  return applyNativeThemeSource(resolveDshNativeThemeSource({
+    preference,
+    fallback: nativeTheme.themeSource || 'dark'
+  }));
+}
+
+function startDshThemeSettingsWatcher() {
+  if (!isLocalUrl(config.targetUrl) || dshThemeSettingsWatchPath) return;
+  dshThemeSettingsWatchPath = DSH_THEME_SETTINGS_PATH;
+  fs.watchFile(dshThemeSettingsWatchPath, { interval: 750, persistent: false }, () => {
+    syncNativeThemeFromDshSettings();
+  });
+}
+
+function stopDshThemeSettingsWatcher() {
+  const watchedPath = dshThemeSettingsWatchPath;
+  dshThemeSettingsWatchPath = '';
+  if (!watchedPath) return;
+  try { fs.unwatchFile(watchedPath); } catch { /* ignore */ }
+}
+
+function isAuthorizedDshThemeFrame(event) {
+  try {
+    if (!hasLiveWebContents(mainWindow) || !event || event.sender !== mainWindow.webContents) return false;
+    const frame = event.senderFrame;
+    return !!frame
+      && frame === event.sender.mainFrame
+      && isTargetPageUrl(frame.url)
+      && isTargetPageUrl(mainWindow.webContents.getURL());
+  } catch {
+    return false;
+  }
+}
 
 function focusWindow(win) {
   if (!isLiveHandle(win)) return false;
@@ -1952,7 +2045,7 @@ async function prepareChosenRuntime(choice, report) {
       if (app.isQuitting || dshUpdateReservation !== reservation) throw new Error('应用正在退出');
       const persisted = persistRuntimeChoice('global', userSettings.serverMode);
       if (!persisted.ok) log('全局 DSH 已准备，但运行时选择未记住:', persisted.message || '保存失败');
-      return { kind: 'global', launcher: global.launcher, args: ['web'], version: global.version };
+      return { kind: 'global', launcher: global.launcher, args: buildDshWebArgs(), version: global.version };
     }
     if (choice === 'npx') {
       report('prepare-npx', '正在准备固定 npx 版本…', { indeterminate: true });
@@ -1960,7 +2053,7 @@ async function prepareChosenRuntime(choice, report) {
       if (app.isQuitting || dshUpdateReservation !== reservation) throw new Error('应用正在退出');
       const persisted = persistRuntimeChoice('npx', userSettings.serverMode);
       if (!persisted.ok) log('npx DSH 已准备，但运行时选择未记住:', persisted.message || '保存失败');
-      return { kind: 'npx', launcher: npx.launcher, args: buildNpxArgs(npx.version, ['dsh', 'web']), version: npx.version };
+      return { kind: 'npx', launcher: npx.launcher, args: buildNpxDshWebArgs(npx.version), version: npx.version };
     }
     throw new Error('运行时选择无效');
   } finally {
@@ -2005,11 +2098,11 @@ async function resolveServerRuntime(report) {
     });
     if (noPreferenceSelection.kind === 'npx') {
       persistRuntimePreference('npx');
-      return { kind: 'npx', launcher: detected.npx.launcher, args: buildNpxArgs(detected.npx.version, ['dsh', 'web']), version: detected.npx.version };
+      return { kind: 'npx', launcher: detected.npx.launcher, args: buildNpxDshWebArgs(detected.npx.version), version: detected.npx.version };
     }
     if (noPreferenceSelection.kind === 'global') {
       persistRuntimePreference('global');
-      return { kind: 'global', launcher: detected.global.launcher, args: ['web'], version: detected.global.version };
+      return { kind: 'global', launcher: detected.global.launcher, args: buildDshWebArgs(), version: detected.global.version };
     }
   }
   const order = probedWithoutPreference ? [] : (mode === 'npx'
@@ -2024,7 +2117,7 @@ async function resolveServerRuntime(report) {
       if (app.isQuitting) throw new Error('应用正在退出');
       if (detected.npx.found) {
         if (mode === 'auto') persistRuntimePreference('npx');
-      return { kind: 'npx', launcher: detected.npx.launcher, args: buildNpxArgs(detected.npx.version, ['dsh', 'web']), version: detected.npx.version };
+        return { kind: 'npx', launcher: detected.npx.launcher, args: buildNpxDshWebArgs(detected.npx.version), version: detected.npx.version };
       }
     } else {
       report('detect-global', '正在验证全局 DSH…');
@@ -2032,7 +2125,7 @@ async function resolveServerRuntime(report) {
       if (app.isQuitting) throw new Error('应用正在退出');
       if (detected.global.found) {
         if (mode === 'auto') persistRuntimePreference('global');
-        return { kind: 'global', launcher: detected.global.launcher, args: ['web'], version: detected.global.version };
+        return { kind: 'global', launcher: detected.global.launcher, args: buildDshWebArgs(), version: detected.global.version };
       }
     }
   }
@@ -2715,6 +2808,13 @@ async function stopGlobalDshUpdate(reason = '应用正在退出') {
 }
 
 // ---------------- IPC ----------------
+ipcMain.on('dsh-page-theme', (event, payload) => {
+  if (!isAuthorizedDshThemeFrame(event)) return;
+  const scheme = payload && payload.scheme;
+  if (scheme !== 'light' && scheme !== 'dark') return;
+  syncNativeThemeFromDshPage(scheme);
+});
+
 ipcMain.handle('retry-connect', (e) => {
   requireAuthorizedFrame(e, 'main');
   return loadWithConnectFlow();
@@ -3240,6 +3340,8 @@ if (!gotLock) {
   app.whenReady().then(() => {
     cleanOldLogs();
     applyLoginItem();
+    initializeDshNativeTheme();
+    startDshThemeSettingsWatcher();
     createWindow();
     // 启动后 10 秒自动检查（仅检查，不自动下载）。能力检查在 helper 内，
     // 因此开发模式/portable/未知 Linux 格式不会触碰 autoUpdater；失败会缓存
@@ -3277,6 +3379,7 @@ if (!gotLock) {
   });
 
   app.on('will-quit', () => {
+    stopDshThemeSettingsWatcher();
     destroyTray();
   });
 
@@ -3285,6 +3388,7 @@ if (!gotLock) {
   });
 
   app.on('quit', () => {
+    stopDshThemeSettingsWatcher();
     destroyTray();
   });
 }

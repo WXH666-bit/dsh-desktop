@@ -691,7 +691,7 @@ function normalizeCommandText(value) {
 
 function isLegacyNpxServerCommand(value) {
   const command = normalizeCommandText(value);
-  return /^npx(?:\.cmd)?\s+-y\s+@deepseek-ai\/dsh\s+web$/i.test(command);
+  return /^npx(?:\.cmd)?\s+-y\s+@deepseek-ai\/dsh\s+web(?:\s+--no-open)?$/i.test(command);
 }
 
 function isExplicitServerCommand(value, legacyDefault = 'npx -y @deepseek-ai/dsh web') {
@@ -773,6 +773,61 @@ function buildNpxArgs(pinnedVersion, command = ['dsh', '--version'], { offline =
 
 function buildNpxLatestArgs(command = ['dsh', '--version']) {
   return ['--yes', '--prefer-online', '--package', '@deepseek-ai/dsh@latest', ...command];
+}
+
+// Desktop-managed DSH instances render inside Electron. Keep the browser
+// suppression flag in one place so global, cached-npx, chooser, and fallback
+// launch paths cannot drift apart.
+function buildDshWebArgs() {
+  return ['web', '--no-open'];
+}
+
+function buildNpxDshWebArgs(pinnedVersion) {
+  return buildNpxArgs(pinnedVersion, ['dsh', ...buildDshWebArgs()]);
+}
+
+// DSH persists its built-in appearance choice under the ui-theme namespace.
+// Parse only that small YAML shape; malformed or unfamiliar documents simply
+// return no preference and let the rendered page remain authoritative.
+function parseDshThemePreference(documentText) {
+  if (typeof documentText !== 'string' || !documentText) return '';
+  const lines = documentText.split(/\r?\n/);
+  let sectionIndent = -1;
+
+  for (const rawLine of lines) {
+    const trimmed = rawLine.trim();
+    if (!trimmed || trimmed.startsWith('#') || trimmed === '---') continue;
+    const indent = (rawLine.match(/^[\t ]*/) || [''])[0].replace(/\t/g, '  ').length;
+
+    if (sectionIndent < 0) {
+      if (/^(?:ui-theme|"ui-theme"|'ui-theme')\s*:\s*(?:#.*)?$/i.test(trimmed)) {
+        sectionIndent = indent;
+      }
+      continue;
+    }
+
+    if (indent <= sectionIndent) break;
+    const match = trimmed.match(
+      /^preference\s*:\s*(?:"(light|dark|system)"|'(light|dark|system)'|(light|dark|system))(?:\s+#.*)?$/i
+    );
+    if (match) return (match[1] || match[2] || match[3]).toLowerCase();
+  }
+  return '';
+}
+
+function resolveDshNativeThemeSource({ preference = '', pageScheme = '', fallback = 'dark' } = {}) {
+  const normalizedPreference = String(preference || '').trim().toLowerCase();
+  const normalizedPageScheme = String(pageScheme || '').trim().toLowerCase();
+  const normalizedFallback = String(fallback || '').trim().toLowerCase();
+  // Keeping Electron on `system` is important: forcing the currently resolved
+  // color would also freeze DSH's prefers-color-scheme media query.
+  if (normalizedPreference === 'system') return 'system';
+  if (normalizedPageScheme === 'light' || normalizedPageScheme === 'dark') return normalizedPageScheme;
+  if (normalizedPreference === 'light' || normalizedPreference === 'dark') return normalizedPreference;
+  if (normalizedFallback === 'light' || normalizedFallback === 'dark' || normalizedFallback === 'system') {
+    return normalizedFallback;
+  }
+  return 'system';
 }
 
 function isValidPinnedRuntimeManifest(manifest, schemaVersion = 1) {
@@ -961,6 +1016,10 @@ module.exports = {
   parseCommandLine,
   buildNpxArgs,
   buildNpxLatestArgs,
+  buildDshWebArgs,
+  buildNpxDshWebArgs,
+  parseDshThemePreference,
+  resolveDshNativeThemeSource,
   isValidPinnedRuntimeManifest,
   resolveRuntimeChoicePersistence,
   reconcileRuntimeSettings,

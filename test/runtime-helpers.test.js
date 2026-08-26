@@ -13,6 +13,10 @@ const {
   isStrictSemver,
   buildNpxArgs,
   buildNpxLatestArgs,
+  buildDshWebArgs,
+  buildNpxDshWebArgs,
+  parseDshThemePreference,
+  resolveDshNativeThemeSource,
   isValidPinnedRuntimeManifest,
   resolveRuntimeChoicePersistence,
   reconcileRuntimeSettings,
@@ -101,6 +105,32 @@ test('pinned npx args stay offline and manifests reject unknown/future schemas',
   assert.equal(isValidPinnedRuntimeManifest({ ...valid, pinnedVersion: 'latest' }, 1), false);
 });
 
+test('managed DSH web launches always suppress the external browser', () => {
+  assert.deepEqual(buildDshWebArgs(), ['web', '--no-open']);
+  assert.deepEqual(buildNpxDshWebArgs('0.1.1-rc.2'), [
+    '--yes', '--offline', '--package', '@deepseek-ai/dsh@0.1.1-rc.2',
+    'dsh', 'web', '--no-open'
+  ]);
+  assert.deepEqual(buildNpxDshWebArgs('latest'), []);
+});
+
+test('DSH theme preference parser and native source resolver preserve system mode', () => {
+  assert.equal(parseDshThemePreference([
+    'ui-onboarding:',
+    '  welcomeNoticeVersion: 1',
+    'ui-theme:',
+    '  preference: dark',
+    'agent-default-model:',
+    '  provider: deepseek-official'
+  ].join('\n')), 'dark');
+  assert.equal(parseDshThemePreference('ui-theme:\n  preference: "system" # follow OS\n'), 'system');
+  assert.equal(parseDshThemePreference('ui-theme:\n  unexpected: light\nnext: value\n'), '');
+  assert.equal(resolveDshNativeThemeSource({ preference: 'system', pageScheme: 'dark' }), 'system');
+  assert.equal(resolveDshNativeThemeSource({ preference: 'light', pageScheme: 'dark' }), 'dark');
+  assert.equal(resolveDshNativeThemeSource({ preference: 'light' }), 'light');
+  assert.equal(resolveDshNativeThemeSource({ pageScheme: 'light' }), 'light');
+});
+
 test('DSH version parsing consumes stdout only and returns the first strict semver', () => {
   const stdout = 'DSH Harness 0.4.2-rc.1\nready';
   const stderr = "npm warn EBADENGINE current: { node: 'v20.19.5', npm: '10.8.2' }";
@@ -154,6 +184,7 @@ test('auto runtime choice honors preference, otherwise pinned npx when both exis
 
 test('custom command recognition ignores only the shipped legacy npx default', () => {
   assert.equal(isLegacyNpxServerCommand('npx -y @deepseek-ai/dsh web'), true);
+  assert.equal(isLegacyNpxServerCommand('npx -y @deepseek-ai/dsh web --no-open'), true);
   assert.equal(isLegacyNpxServerCommand('  NPX   -Y   @DeepSeek-AI/DSH   WEB  '), true);
   assert.equal(isLegacyNpxServerCommand('npx -y @deepseek-ai/dsh@0.1.1 web'), false);
   assert.equal(isExplicitServerCommand('npx -y @deepseek-ai/dsh@0.1.1 web'), true);

@@ -1,5 +1,6 @@
 /**
- * 主窗口预加载脚本：只向 loading.html 暴露连接等待所需 API。
+ * 主窗口预加载脚本：只向 loading.html 暴露连接等待所需 API；目标 DSH
+ * 页面仅由隔离脚本读取主题标记并单向通知主进程，不获得 Electron API。
  * 设置窗口使用独立的 settings-preload.js；目标 DSH 页面即使看到了此桥也
  * 会在主进程 IPC 授权层被拒绝。
  */
@@ -31,6 +32,7 @@ function getExpectedLoadingUrl() {
 }
 
 const EXPECTED_LOADING_URL = getExpectedLoadingUrl();
+const DSH_THEME_CHANNEL = 'dsh-page-theme';
 
 function isExactLoadingDocument() {
   if (!EXPECTED_LOADING_URL) return false;
@@ -51,6 +53,41 @@ function isExactLoadingDocument() {
   }
 }
 
+// Observe only DSH's rendered theme marker. Nothing is exposed to the target
+// page: the isolated preload sends a one-way, validation-gated hint to main.
+function observeDshTheme() {
+  const publish = (() => {
+    let lastScheme = '';
+    return () => {
+      const body = document.body;
+      if (!body) return;
+      const rootScheme = String(document.documentElement.style.colorScheme || '').trim().toLowerCase();
+      const scheme = body.hasAttribute('data-ds-dark-theme') || rootScheme === 'dark' ? 'dark' : 'light';
+      if (scheme === lastScheme) return;
+      lastScheme = scheme;
+      ipcRenderer.send(DSH_THEME_CHANNEL, { scheme });
+    };
+  })();
+
+  const start = () => {
+    if (!document.body) return;
+    publish();
+    const observer = new MutationObserver(publish);
+    observer.observe(document.body, {
+      attributes: true,
+      attributeFilter: ['data-ds-dark-theme']
+    });
+    observer.observe(document.documentElement, {
+      attributes: true,
+      attributeFilter: ['style']
+    });
+    window.addEventListener('pagehide', () => observer.disconnect(), { once: true });
+  };
+
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', start, { once: true });
+  else start();
+}
+
 // The sandbox preload is evaluated again for every document.  Expose the
 // small loading-page bridge only for the exact local loading document; the
 // main-process frame check remains the authoritative IPC boundary.
@@ -69,4 +106,6 @@ if (isExactLoadingDocument()) {
       return () => ipcRenderer.removeListener('conn-status', listener);
     }
   });
+} else if (window.location.protocol === 'http:' || window.location.protocol === 'https:') {
+  observeDshTheme();
 }
