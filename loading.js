@@ -11,6 +11,7 @@
   const countdownEl = $('countdown');
   const choicesEl = $('choices');
   const actionsEl = $('actions');
+  const authForm = $('authForm');
   const choiceButtons = Array.from(document.querySelectorAll('[data-choice]'));
   const phaseLabels = {
     probe: 'PROBE',
@@ -25,6 +26,8 @@
     'launch-npx': 'LAUNCH NPX',
     'launch-custom': 'LAUNCH CUSTOM',
     'wait-ready': 'WAIT READY',
+    'auth-required': 'AUTHENTICATION',
+    authenticate: 'AUTHENTICATING',
     ready: 'READY',
     error: 'ERROR'
   };
@@ -87,6 +90,7 @@
       progressEl.setAttribute('aria-valuetext', '处理中');
     }
     setBodyState(next);
+    authForm.hidden = phase !== 'auth-required';
     const showChoices = phase === 'choose-runtime' && !choosing;
     choicesEl.style.display = showChoices ? 'grid' : '';
     actionsEl.style.display = phase === 'choose-runtime' ? 'none' : (next.kind === 'error' || phase === 'error' ? 'flex' : '');
@@ -109,6 +113,21 @@
         if (state) render({ ...state, kind: 'error', phase: 'error', text: '运行时选择失败', detail: error && error.message ? error.message : String(error), progress: null, indeterminate: true });
       }
     });
+  });
+
+  authForm.addEventListener('submit', async (event) => {
+    event.preventDefault();
+    const button = $('authSubmit');
+    if (button.disabled) return;
+    button.disabled = true;
+    $('authError').textContent = '';
+    const url = $('authUrl').value.trim();
+    $('authUrl').value = '';
+    try {
+      const result = await window.dshBridge.authenticate(url);
+      if (!result?.ok) $('authError').textContent = result?.message || '认证未完成，请使用当前服务输出的地址重试。';
+    } catch { $('authError').textContent = '认证失败，请重试。'; }
+    finally { button.disabled = false; }
   });
 
   $('retry').addEventListener('click', () => {

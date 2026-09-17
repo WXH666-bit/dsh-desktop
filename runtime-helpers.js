@@ -51,7 +51,9 @@ function normalizeNpmRegistry(value) {
 }
 
 function maskSensitiveText(value) {
-  return String(value || '').replace(/([a-z][a-z\d+.-]*:\/\/)([^\s/@]+):([^\s/@]+)@/gi, '$1***:***@');
+  return String(value || '')
+    .replace(/([a-z][a-z\d+.-]*:\/\/)([^\s/@]+):([^\s/@]+)@/gi, '$1***:***@')
+    .replace(/([?&]token=)[^\s&#"'<>]*/gi, '$1[REDACTED]');
 }
 
 function buildProxyEnvironment(proxyUrl, baseEnv = {}) {

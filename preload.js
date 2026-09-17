@@ -96,6 +96,7 @@ if (isExactLoadingDocument()) {
     retryConnect: () => ipcRenderer.invoke('retry-connect'),
     openConfigFolder: () => ipcRenderer.invoke('open-config-folder'),
     chooseRuntime: (choice) => ipcRenderer.invoke('connection:choose-runtime', choice),
+    authenticate: (url) => ipcRenderer.invoke('connection:authenticate', url),
     onStatus: (cb) => {
       const listener = (_e, status) => cb(status);
       ipcRenderer.on('conn-status', listener);

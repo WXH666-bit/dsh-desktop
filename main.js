@@ -25,6 +25,8 @@ const fs = require('fs');
 const { spawn } = require('child_process');
 const { pathToFileURL } = require('url');
 const { autoUpdater } = require('electron-updater');
+const { cleanTargetUrl, validateAuthUrl, createLaunchUrlCollector, probeServer, exchangeAuthUrl } = require('./connection-helpers');
+const { sessionRequest } = require('./electron-connection');
 const {
   DEFAULT_SETTINGS,
   NPM_REGISTRY_DEFAULT,
@@ -948,7 +950,7 @@ function reportLogFailure(prefix, error) {
 
 function log(...args) {
   const now = new Date();
-  const line = `[${now.toLocaleString()}] ${args.join(' ')}`;
+  const line = `[${now.toLocaleString()}] ${maskSensitiveText(args.join(' '))}`;
   try {
     // Resolve the filename for every write so a long-running process switches
     // files automatically after local midnight.
@@ -1141,17 +1143,9 @@ function handleSettingsNavigation(event, u, win) {
 }
 
 async function checkServer(urlStr, timeoutMs = 3000) {
-  let timer = null;
-  try {
-    const ac = new AbortController();
-    timer = setTimeout(() => ac.abort(), timeoutMs);
-    const res = await fetch(urlStr, { signal: ac.signal, redirect: 'follow' });
-    return res.status < 500;
-  } catch {
-    return false;
-  } finally {
-    if (timer) clearTimeout(timer);
-  }
+  if (!hasLiveWebContents(mainWindow)) return { state: 'offline', status: 0 };
+  const browserSession = mainWindow.webContents.session;
+  return probeServer((url, options) => sessionRequest(browserSession, url, options), urlStr, timeoutMs);
 }
 
 function getIconPath() {
@@ -1630,10 +1624,25 @@ function startServer(launchSpec) {
     env: dshRuntimeEnv
   });
   child.__dshLaunchSpec = launchSpec;
-  child.stdout?.on('data', (d) => log(label, trimTail(String(d), 4000)));
-  child.stderr?.on('data', (d) => log(`${label}:err`, trimTail(String(d), 4000)));
+  child.__dshAuthUrl = '';
+  for (const [stream, streamLabel] of [[child.stdout, label], [child.stderr, `${label}:err`]]) {
+    const collect = createLaunchUrlCollector(config.targetUrl, (url) => { child.__dshAuthUrl = url; });
+    let logBuffer = '';
+    stream?.setEncoding('utf8');
+    stream?.on('data', (data) => {
+      collect(data);
+      // Redact complete lines, so a token split across chunks cannot leak.
+      logBuffer += data;
+      const lines = logBuffer.split(/\r?\n/);
+      logBuffer = lines.pop();
+      for (const line of lines) log(streamLabel, trimTail(maskSensitiveText(line), 4000));
+      if (logBuffer.length > 65536) logBuffer = '';
+    });
+    stream?.on('end', () => { collect('', true); if (logBuffer) log(streamLabel, maskSensitiveText(logBuffer)); });
+  }
   child.once('error', (error) => log(label, '启动失败:', error.message || String(error)));
   child.once('exit', (code, signal) => {
+    child.__dshAuthUrl = '';
     log(label, '进程退出:', code === null ? `signal ${signal || 'unknown'}` : code);
     if (serverProc === child) serverProc = null;
   });
@@ -1982,18 +1991,25 @@ async function waitForServerReady(url, child, timeoutMs, onTick) {
   const started = Date.now();
   const timeout = Math.max(1000, Number(timeoutMs) || 600000);
   const deadline = started + timeout;
+  let authenticationSeenAt = 0;
+  let lastProbe = null;
   const exitPromise = observeChildExit(child);
   try {
     while (Date.now() < deadline && !app.isQuitting) {
+      if (child && (child.__dshError || child.__dshExit || !isChildProcessRunning(child))) {
+        throw makeChildExitError({ ...(child.__dshExit || {}), error: child.__dshError, stderr: child.__dshStderr || '' });
+      }
       const remaining = Math.max(100, Math.min(1500, deadline - Date.now()));
       const check = checkServer(url, remaining);
       const result = await Promise.race([
-        check.then((ok) => ({ type: 'probe', ok })),
-        exitPromise.then((exit) => ({ type: 'exit', exit })),
-        sleep(Math.min(250, remaining)).then(() => ({ type: 'tick' }))
+        check.then((probe) => ({ type: 'probe', probe })),
+        exitPromise.then((exit) => ({ type: 'exit', exit }))
       ]);
       if (result.type === 'exit') throw makeChildExitError(result.exit);
-      if (result.type === 'probe' && result.ok) {
+      lastProbe = result.probe;
+      if (result.probe?.state === 'auth-required' && !authenticationSeenAt) authenticationSeenAt = Date.now();
+      if (result.type === 'probe' && (result.probe.state === 'ready'
+        || (result.probe.state === 'auth-required' && (child.__dshAuthUrl || Date.now() - authenticationSeenAt >= 3000)))) {
         // A probe response and child exit can land in the same turn. Yield
         // once, then inspect the observed child state before declaring ready.
         await new Promise((resolve) => setImmediate(resolve));
@@ -2001,13 +2017,18 @@ async function waitForServerReady(url, child, timeoutMs, onTick) {
           const observed = child.__dshExit || { error: child.__dshError || new Error('启动进程已退出') };
           throw makeChildExitError({ ...observed, stderr: child.__dshStderr || '' });
         }
-        return true;
+        return result.probe;
       }
+      // DSH listens before the frontend fallback route is registered. During
+      // that interval even our own healthy child returns 404. Keep polling
+      // until ready/auth-required, child exit, or the configured deadline.
       const elapsed = Date.now() - started;
       if (typeof onTick === 'function') onTick(elapsed, timeout);
+      await sleep(Math.min(250, Math.max(0, deadline - Date.now())));
     }
-    if (app.isQuitting) return false;
-    const timeoutError = new Error(`等待 DSH 服务就绪超时（${Math.round(timeout / 1000)} 秒）`);
+    if (app.isQuitting) return { state: 'offline', status: 0 };
+    const responseDetail = lastProbe?.status ? `；最后一次响应为 HTTP ${lastProbe.status}` : '';
+    const timeoutError = new Error(`等待 DSH 服务就绪超时（${Math.round(timeout / 1000)} 秒）${responseDetail}`);
     timeoutError.timeout = true;
     throw timeoutError;
   } finally {
@@ -2145,7 +2166,58 @@ async function resolveServerRuntime(report) {
   }
 }
 
+let currentConnectionSource = '';
+let authenticating = false;
+
+async function showAuthenticationRequired(win, message = '') {
+  if (!hasLiveWebContents(win) || mainWindow !== win || app.isQuitting) return;
+  if (!isExactLoadingDocument(win)) await loadInternalLoadingPage(win);
+  setConnectionPhase('auth-required', 'DSH 服务已启动，需要认证', {
+    kind: 'error',
+    detail: message || '请输入当前 dsh web 启动输出的完整认证地址。外部服务不会被关闭或替换。'
+  });
+}
+
+async function enterTarget(win, probe, authUrl = '') {
+  if (!hasLiveWebContents(win) || mainWindow !== win || app.isQuitting) return;
+  if (probe.state === 'auth-required' && authUrl) {
+    setConnectionPhase('authenticate', '正在完成 DSH 认证…');
+    try {
+      await exchangeAuthUrl((url, options) => sessionRequest(win.webContents.session, url, options), authUrl, config.targetUrl);
+      probe = await checkServer(config.targetUrl);
+    } catch (error) {
+      await showAuthenticationRequired(win, error.message);
+      return;
+    }
+  }
+  if (probe.state === 'auth-required') return showAuthenticationRequired(win);
+  if (!hasLiveWebContents(win) || mainWindow !== win || app.isQuitting) return;
+  if (probe.state !== 'ready') {
+    setConnectionPhase('error', probe.state === 'offline' ? '无法连接 DSH 服务' : `目标地址返回非预期响应（HTTP ${probe.status}）`, {
+      detail: '请检查目标地址和端口，确认该地址运行的是 DSH Web 服务。'
+    });
+    return;
+  }
+  let navigationStatus = 0;
+  const onNavigate = (_event, _url, status) => { navigationStatus = status; };
+  win.webContents.on('did-navigate', onNavigate);
+  try {
+    setConnectionPhase('ready', '连接成功，正在进入…', { progress: 100, indeterminate: false });
+    await win.loadURL(cleanTargetUrl(config.targetUrl));
+    if (navigationStatus === 401) await showAuthenticationRequired(win, '浏览器会话尚未通过认证，请重新提供当前服务的认证地址。');
+    else if (navigationStatus >= 400) throw new Error(`页面返回 HTTP ${navigationStatus}`);
+  } catch (error) {
+    if (!hasLiveWebContents(win) || mainWindow !== win) return;
+    await loadInternalLoadingPage(win);
+    if (navigationStatus === 401) await showAuthenticationRequired(win);
+    else setConnectionPhase('error', '页面加载失败', { detail: maskSensitiveText(error.message) });
+  } finally {
+    if (hasLiveWebContents(win)) win.webContents.removeListener('did-navigate', onNavigate);
+  }
+}
+
 async function loadWithConnectFlow() {
+  if (authenticating) return;
   // 互斥：连接进行中忽略重复触发（如轮询等待期间多次点击「重试连接」）
   if (connecting) {
     if (connectingWindow === mainWindow) {
@@ -2166,9 +2238,10 @@ async function loadWithConnectFlow() {
     if (!isLiveHandle(win) || mainWindow !== win) return;
     await loadInternalLoadingPage(win);
     setConnectionPhase('probe', '正在探测 DS Harness…');
-    let ok = await checkServer(config.targetUrl);
+    let probe = await checkServer(config.targetUrl);
     let child = null;
-    if (!ok && config.autoStartServer && isLocalUrl(config.targetUrl)) {
+    currentConnectionSource = serverProc && isChildProcessRunning(serverProc) ? serverProc.__dshLaunchSpec?.kind || 'custom' : 'existing';
+    if (probe.state === 'offline' && config.autoStartServer && isLocalUrl(config.targetUrl)) {
       let runtime;
       try {
         setConnectionPhase('detect-proxy', '正在检测网络代理…', { indeterminate: true });
@@ -2198,18 +2271,17 @@ async function loadWithConnectFlow() {
             : runtime.kind === 'custom' ? 'launch-custom' : 'launch-managed';
         setConnectionPhase(launchPhase, '正在启动 DSH 服务…', { detail: runtime.version ? `版本 ${runtime.version}` : '' });
         child = startServer(runtime);
+        currentConnectionSource = runtime.kind;
         const timeoutMs = Math.max(1000, (Number(config.serverTimeout) || 600) * 1000);
         setConnectionPhase('wait-ready', '正在等待 DSH 服务就绪…', { timeoutMs });
-        ok = await waitForServerReady(config.targetUrl, child, timeoutMs, (elapsed, timeout) => {
+        probe = await waitForServerReady(config.targetUrl, child, timeoutMs, (elapsed, timeout) => {
           const progress = connectionPhaseProgress('wait-ready', elapsed, timeout);
           setConnectionPhase('wait-ready', '正在等待 DSH 服务就绪…', { progress, timeoutMs: timeout });
         });
       } catch (error) {
         if (child) await killServer(child);
         const detail = error && error.stderr ? trimTail(error.stderr) : '';
-        const text = error && error.timeout
-          ? `DSH 服务在 ${Math.round((Number(config.serverTimeout) || 600))} 秒内未就绪`
-          : (error && error.message ? error.message : String(error));
+        const text = error && error.message ? error.message : String(error);
         setConnectionPhase('error', text, {
           detail: detail || '请检查日志、配置文件与 DSH 输出；~/.dsh 中的配置错误不会被应用修改。'
         });
@@ -2218,19 +2290,9 @@ async function loadWithConnectFlow() {
     }
 
     if (!isLiveHandle(win) || mainWindow !== win) return;
-    if (ok) {
-      setConnectionPhase('ready', '连接成功，正在进入…', { progress: 100, indeterminate: false });
-      await win.loadURL(config.targetUrl).catch((err) => {
-        log('loadURL 失败:', err.message);
-        if (isLiveHandle(win) && mainWindow === win) {
-          setConnectionPhase('error', '页面加载失败：' + err.message, { detail: err.stack || '' });
-        }
-      });
-    } else {
-      setConnectionPhase('error', `无法连接 ${config.targetUrl}`, {
-        detail: '目标服务未就绪；可检查端口、代理和 DSH 日志后重试。'
-      });
-    }
+    const authOwner = child || serverProc;
+    const authUrl = authOwner?.__dshAuthUrl || validateAuthUrl(config.targetUrl, config.targetUrl);
+    await enterTarget(win, probe, authUrl);
   } finally {
     connecting = false;
     connectingWindow = null;
@@ -2819,6 +2881,18 @@ ipcMain.handle('retry-connect', (e) => {
   requireAuthorizedFrame(e, 'main');
   return loadWithConnectFlow();
 });
+ipcMain.handle('connection:authenticate', async (e, value) => {
+  requireAuthorizedFrame(e, 'main');
+  if (connecting || authenticating || app.isQuitting) return { ok: false, message: '连接操作进行中，请稍后重试' };
+  const url = validateAuthUrl(value, config.targetUrl);
+  if (!url) return { ok: false, message: '请输入与目标地址同源、包含 token 的完整认证地址' };
+  const win = mainWindow;
+  authenticating = true;
+  try {
+    await enterTarget(win, { state: 'auth-required', status: 401 }, url);
+    return { ok: !isExactLoadingDocument(win) };
+  } finally { authenticating = false; }
+});
 ipcMain.handle('loading:subscribe', (e) => {
   requireAuthorizedFrame(e, 'main');
   // Replay only to the exact loading frame that registered. Future sends are
@@ -2854,6 +2928,7 @@ ipcMain.handle('settings:get', (e) => {
     ok: true,
     settings: { ...userSettings },
     runtimePreference,
+    connectionSource: currentConnectionSource,
     loginItemActual: getLoginItemStatus(),
     closeToTrayLegacy: config.closeToTray // 兼容提示：config.json 的旧字段已由设置界面取代
   };

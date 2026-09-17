@@ -1,7 +1,7 @@
 {
   "name": "dsh-desktop",
   "productName": "DS Harness",
-  "version": "1.2.4",
+  "version": "1.2.5",
   "description": "DS Harness 桌面版 — 将 DSH Web UI 封装为原生桌面应用（内嵌浏览器内核渲染，桌面级体验）",
   "author": {
     "name": "WXH",
@@ -12,6 +12,7 @@
   "scripts": {
     "start": "electron .",
     "test": "node --test",
+    "test:connection": "node integration/run-connection.cjs",
     "dist": "electron-builder",
     "dist:win": "electron-builder --win nsis portable",
     "dist:mac": "electron-builder --mac dmg zip --x64 --arm64",
@@ -41,6 +42,8 @@
       "settings.js",
       "settings-preload.js",
       "runtime-helpers.js",
+      "connection-helpers.js",
+      "electron-connection.js",
       "assets/**/*"
     ],
     "extraResources": [

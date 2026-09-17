@@ -43,6 +43,8 @@
       throw new Error(response?.message || '设置数据格式无效');
     }
     const { settings, loginItemActual } = response;
+    const sourceNames = { existing: '已有服务（未由本应用启动）', global: '本应用启动的全局 DSH', npx: '本应用启动的固定 npx 缓存', custom: '本应用使用自定义命令启动' };
+    $('connectionSource').textContent = `当前连接来源：${sourceNames[response.connectionSource] || '尚未连接'}`;
     elLogin.checked = loginItemActual !== undefined ? !!loginItemActual : !!settings.loginItem;
     currentMode = settings.serverMode === 'global' || settings.serverMode === 'npx' ? settings.serverMode : 'auto';
     segSelect(elClose, settings.closeAction === 'tray' ? 'tray' : 'exit');
@@ -135,14 +137,14 @@
     segSelect(elMode, currentMode);
     if (currentMode === 'global') {
       elModeDesc.textContent = dshSource === 'global' && dshFound
-        ? '当前使用已验证的全局 dsh web'
+        ? '启动时使用已验证的全局 dsh web'
         : '未检测到全局 dsh；启动页会提供一次性全局安装选项';
       elUpdateRow.style.display = dshCanUpdate && dshSource === 'global' ? 'flex' : 'none';
       btnUpdate.disabled = !(dshCanUpdate && dshSource === 'global');
       btnUpdate.title = dshCanUpdate && dshSource === 'global' ? '' : '未检测到全局 dsh，无法更新';
     } else if (currentMode === 'npx') {
       elModeDesc.textContent = dshSource === 'npx' && dshFound
-        ? `当前使用 npx 缓存中的固定版本${dshVersion ? `（${dshVersion}）` : ''}`
+        ? `启动时使用 npx 缓存中的固定版本${dshVersion ? `（${dshVersion}）` : ''}`
         : '未检测到 npx 缓存；启动页会提供一次性下载选项';
       elUpdateRow.style.display = dshCanUpdate && dshSource === 'npx' ? 'flex' : 'none';
       btnUpdate.disabled = !(dshCanUpdate && dshSource === 'npx');
@@ -155,12 +157,12 @@
       btnUpdate.disabled = true;
       btnUpdate.title = '自定义命令需自行更新';
     } else if (dshSource === 'npx' && dshFound) {
-      elModeDesc.textContent = `自动模式当前使用 npx 缓存固定版本${dshVersion ? `（${dshVersion}）` : ''}`;
+      elModeDesc.textContent = `自动模式启动时选择 npx 缓存固定版本${dshVersion ? `（${dshVersion}）` : ''}`;
       elUpdateRow.style.display = dshCanUpdate ? 'flex' : 'none';
       btnUpdate.disabled = !dshCanUpdate;
       btnUpdate.title = dshCanUpdate ? '' : '当前没有可更新的 DSH 运行时';
     } else if (dshSource === 'global' && dshFound) {
-      elModeDesc.textContent = `自动模式当前使用全局 dsh${dshVersion ? `（${dshVersion}）` : ''}`;
+      elModeDesc.textContent = `自动模式启动时选择全局 dsh${dshVersion ? `（${dshVersion}）` : ''}`;
       elUpdateRow.style.display = dshCanUpdate ? 'flex' : 'none';
       btnUpdate.disabled = !dshCanUpdate;
       btnUpdate.title = dshCanUpdate ? '' : '当前没有可更新的 DSH 运行时';

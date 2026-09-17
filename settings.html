@@ -155,7 +155,9 @@
   <div class="card">
     <div class="row">
       <div style="flex:1">
-        <div class="label">DSH 启动方式</div>
+          <div class="label">DSH 启动方式</div>
+          <div class="desc">用于应用启动本地 DSH；目标地址已有可用服务时直接连接。</div>
+          <div class="desc" id="connectionSource"></div>
         <div class="desc" id="serverModeDesc"></div>
       </div>
       <span class="status" id="dshStatus">检测中…</span>
@@ -224,7 +226,7 @@
 
   <div class="footer">
     · 服务启动方式修改后，重启应用生效<br />
-    · 自动模式优先复用已固定的 npx 缓存或全局 dsh；缺少运行时会在启动页询问
+    · 自动模式记住上次运行方式，不可用时尝试另一种；缺少运行时会在启动页询问
   </div>
 
   <script src="settings.js"></script>

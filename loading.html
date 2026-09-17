@@ -111,6 +111,12 @@
       <div class="progress" id="progress" role="progressbar" aria-label="启动进度" aria-valuemin="0" aria-valuemax="100" aria-valuetext="正在准备"><span id="progressFill"></span></div>
       <div class="status" id="status" aria-live="polite">正在初始化…</div>
       <div class="detail" id="detail"></div>
+      <form id="authForm" hidden style="margin-top:16px">
+        <label for="authUrl">DSH 认证地址</label>
+        <input id="authUrl" type="password" autocomplete="off" spellcheck="false" placeholder="粘贴 dsh web 输出的完整 URL" required style="width:100%;padding:12px;margin:8px 0;color:var(--ink);background:var(--panel);border:1px solid var(--line);border-radius:8px" />
+        <button id="authSubmit" class="action" type="submit">认证并连接</button>
+        <p id="authError" role="alert"></p>
+      </form>
       <div class="timing" aria-hidden="true"><span id="elapsed">已用 0 秒</span><span id="countdown"></span></div>
       <div class="choices" id="choices" aria-label="选择 DSH 运行方式">
         <button class="choice" data-choice="global" type="button"><strong>安装到全局</strong><small>执行 npm install -g；系统其他地方也可使用，可能需要权限，更新会影响全局版本。</small></button>
