@@ -22,6 +22,8 @@ dsh-desktop/
 ├── main.js        # Electron 主进程（窗口、服务管理、托盘、菜单）
 ├── preload.js     # 预加载桥接（等待页 ↔ 主进程）
 ├── loading.html   # 启动等待页（服务未就绪时的过渡界面）
+├── loading.css    # 启动页明暗主题与鲸鱼娘动画
+├── loading.js     # 连接状态、认证和启动方式选择
 ├── runtime-helpers.js # 主进程与测试共用的纯状态/格式校验规则
 ├── config.json    # 核心配置（改这里即可适配你的部署）
 ├── assets/
@@ -32,18 +34,22 @@ dsh-desktop/
 
 ## 快速开始（本地运行）
 
-要求：Node.js ≥ 22.12.0（[下载](https://nodejs.org/)）。本地目标首次启动时，等待页会让你选择全局安装或下载到 npx 缓存，不会静默改变系统环境。
+桌面端开发需要 Node.js ≥ 22.12.0（[下载](https://nodejs.org/)）。本地 DSH 另有版本要求，以目标包的 `engines.node` 为准。首次启动时，等待页会让你选择全局安装或下载到 npx 缓存。
 
 ```bash
 npm install     # 安装 Electron 与打包工具
 npm start       # 启动桌面壳
 ```
 
-启动流程：等待页出现 → 探测目标、代理和可复用运行时 →（必要时）选择“安装到全局”或“下载到缓存”→ 固定版本启动 → 服务就绪 → 自动进入 DSH 界面。自动模式按已记录偏好和本次实际探测形式运行；无偏好时，有效 pinned npx manifest 优先于全局 dsh，否则使用全局 dsh。首次选择 npx 或更新 npx 时先用 `@deepseek-ai/dsh@latest` 与 `--prefer-online` 获取候选版本，再用精确 `@deepseek-ai/dsh@<version>`、`--offline` 验证后写入 userData manifest；正常启动始终使用固定版本离线运行。设置页的“更新 DSH”入口会按本次实际形式更新全局 dsh 或 npx 缓存，npx 更新完成后需重启应用生效。
+启动页按实际连接步骤显示进度。点击鲸鱼娘可以和她打招呼。动画遵循系统的减少动态效果偏好，服务就绪后直接进入工作台。等待超过 4 秒时可展开“启动详情”查看当前步骤和用时。
 
-> 全局安装会执行 `npm install -g @deepseek-ai/dsh`，可能需要权限并影响系统其他调用；缓存选项不安装全局命令。若 DSH 在就绪前退出，等待页会显示退出码、stderr 尾部和文件路径（包括 `~/.dsh` 配置错误），而不是无提示轮询至 600 秒。
+启动时先探测目标、代理和可复用运行时。自动模式优先沿用已记录的偏好。没有偏好时，优先使用已验证的固定 npx 版本，其次使用全局 dsh。
 
-设置页的“无代理时的 npm 镜像”默认是 `https://registry.npmmirror.com`，只影响 DSH 的 npm/npx 下载；检测到或继承代理时保留代理，不由应用覆盖 registry。代理探测失败且无法确认直连时沿用环境/默认网络，不会擅自注入镜像。
+首次安装或点击“更新 DSH”时，桌面端通过 `npm view @deepseek-ai/dsh@latest version engines --json --prefer-online` 查询目标版本，并用 `npm version --json` 获取 npm 实际使用的 Node.js 版本。版本不兼容时会显示当前版本和所需范围，保留已有 DSH。兼容时按当前方式安装对应的精确版本，重启应用后生效。npx 模式还会用 `--offline` 验证版本，再写入 userData 清单。正常启动仍使用固定版本离线运行。
+
+> 全局安装会执行 `npm install -g @deepseek-ai/dsh@<version>`，可能需要权限并影响系统其他调用。缓存选项不安装全局命令。若 DSH 在就绪前退出，等待页会显示退出码、stderr 尾部和文件路径（包括 `~/.dsh` 配置错误）。
+
+在设置页点击“更新代理”或“npm 镜像”即可编辑地址，留空并保存可恢复默认值。npm 镜像默认为 `https://registry.npmmirror.com`，只影响无代理直连时的 DSH 下载。检测到或继承代理时保留代理，不由应用覆盖 registry。代理探测失败且无法确认直连时沿用环境/默认网络，不会擅自注入镜像。
 
 ## 配置说明（config.json）
 
@@ -89,7 +95,7 @@ npm run dist         # 当前平台默认目标
 - **Linux**：electron-builder 生成的 `dsh-desktop-x.x.x-linux-*.AppImage/.deb`
 
 > 打包 Windows 安装包需在 Windows 上执行；macOS 包需在 Mac 上执行（平台限制，非本项目特有）。
-> 若使用本机自动启动 DSH，用户机器需要 Node.js ≥ 22.12.0（npx 会自动获取 DSH）；
+> 若使用本机自动启动 DSH，用户机器需要满足对应 DSH 版本要求的 Node.js。可运行 `npm view @deepseek-ai/dsh@latest engines.node` 查询最新版要求。
 > 若目标用户无 Node 环境，可在服务器部署 DSH 并分发 `targetUrl` 指向远程地址的版本，则桌面壳本身无需 Node.js。
 
 ## 常见问题

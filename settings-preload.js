@@ -11,7 +11,7 @@ contextBridge.exposeInMainWorld('dshBridge', {
 
   // DSH 运行时检测与更新（返回 target/source；更新目标由主进程按实际形式选择）
   detectDsh: () => ipcRenderer.invoke('dsh:detect'),
-  startDshUpdate: () => ipcRenderer.invoke('dsh:update:start'),
+  startDshUpdate: (target) => ipcRenderer.invoke('dsh:update:start', target),
   onUpdateLog: (cb) => ipcRenderer.on('dsh-update-log', (_e, chunk) => cb(chunk)),
   onUpdateDone: (cb) => ipcRenderer.on('dsh-update-done', (_e, result) => cb(result)),
 

@@ -12,7 +12,7 @@ const {
   parseDshVersion,
   isStrictSemver,
   buildNpxArgs,
-  buildNpxLatestArgs,
+  resolveDshInstallPlan,
   buildDshWebArgs,
   buildNpxDshWebArgs,
   parseDshThemePreference,
@@ -145,10 +145,50 @@ test('DSH version parsing consumes stdout only and returns the first strict semv
   assert.equal(isStrictSemver('01.2.3'), false);
 });
 
-test('npx first-use/update parameters resolve latest online then exact offline', () => {
-  assert.deepEqual(buildNpxLatestArgs(['dsh', '--version']), [
-    '--yes', '--prefer-online', '--package', '@deepseek-ai/dsh@latest', 'dsh', '--version'
-  ]);
+test('first install and update resolve the latest tag and install the exact checked prerelease', async () => {
+  const release = { version: '0.3.0-rc.2', engines: { node: '^24.22.3 || >=26.13.1' } };
+  for (const [target, node] of [['global', '24.22.3'], ['npx', '26.13.1']]) {
+    const calls = [];
+    const plan = await resolveDshInstallPlan(target, async (args) => {
+      calls.push(args);
+      return args[0] === 'view' ? release : { node };
+    });
+    assert.deepEqual(calls, [
+      ['view', '@deepseek-ai/dsh@latest', 'version', 'engines', '--json', '--prefer-online'],
+      ['version', '--json']
+    ]);
+    assert.equal(plan.version, release.version);
+    assert.deepEqual(plan.args, target === 'global'
+      ? ['install', '-g', '@deepseek-ai/dsh@0.3.0-rc.2']
+      : ['--yes', '--prefer-online', '--package', '@deepseek-ai/dsh@0.3.0-rc.2', 'dsh', '--version']);
+  }
+});
+
+test('incompatible npm Node versions stop both update paths before installation', async () => {
+  const release = { version: '0.3.0-rc.2', engines: { node: '^24.22.3 || >=26.13.1' } };
+  for (const node of ['24.16.0', '24.22.2', '25.9.0', '26.13.0']) {
+    for (const target of ['global', 'npx']) {
+      await assert.rejects(resolveDshInstallPlan(target, async ([cmd]) => {
+        if (cmd === 'view') return release;
+        assert.equal(cmd, 'version');
+        return { node };
+      }), (error) => error.message.includes(node) && error.message.includes(release.version)
+        && error.message.includes(release.engines.node) && error.message.includes('升级 Node.js'));
+    }
+  }
+});
+
+test('release check handles npm scalar output and rejects unusable metadata', async () => {
+  const plan = await resolveDshInstallPlan('global', async () => '0.2.1-rc.5');
+  assert.equal(plan.version, '0.2.1-rc.5');
+  for (const value of [null, '*', 'latest', '1.2.3 & echo invalid', { version: '1.0.0', engines: { node: 'bad' } }]) {
+    await assert.rejects(resolveDshInstallPlan('global', async () => value), /版本/);
+  }
+  await assert.rejects(resolveDshInstallPlan('npx', async ([cmd]) => cmd === 'view'
+    ? { version: '0.3.0-rc.2', engines: { node: '>=24' } } : { npm: '11.16.0' }), /无法确认/);
+});
+
+test('runtime choices persist in auto and explicit modes', () => {
   assert.deepEqual(resolveRuntimeChoicePersistence({ mode: 'auto', choice: 'npx' }), {
     ok: true, serverMode: 'auto', runtimePreference: 'npx'
   });
@@ -244,14 +284,30 @@ test('proxy child environment preserves loopback exclusions and redacts credenti
   for (const key of [
     'HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY',
     'http_proxy', 'https_proxy', 'all_proxy',
-    'npm_config_proxy', 'npm_config_http_proxy', 'npm_config_https_proxy', 'npm_config_all_proxy',
-    'NPM_CONFIG_PROXY', 'NPM_CONFIG_HTTP_PROXY', 'NPM_CONFIG_HTTPS_PROXY', 'NPM_CONFIG_ALL_PROXY'
+    'npm_config_proxy', 'npm_config_https_proxy',
+    'NPM_CONFIG_PROXY', 'NPM_CONFIG_HTTPS_PROXY'
   ]) {
     assert.equal(env[key], env.HTTPS_PROXY, key);
   }
+  assert.deepEqual(Object.keys(env).filter(key => /^npm_config_(?:http|all)[_-]proxy$/i.test(key)), []);
   assert.match(env.NO_PROXY, /localhost/);
   assert.match(env.NO_PROXY, /127\.0\.0\.1/);
   assert.equal(maskSensitiveText('proxy=http://user:secret@proxy.example:8080'), 'proxy=http://***:***@proxy.example:8080');
+});
+
+test('legacy npm proxy settings are translated only in child environments, without changing the registry', () => {
+  for (const key of ['npm_config_http_proxy', 'NPM_CONFIG_ALL_PROXY', 'Npm_Config_Http-Proxy']) {
+    const baseEnv = Object.freeze({ [key]: 'http://inherited.example:8080' });
+    const { env, route } = buildDshNetworkEnvironment({ baseEnv, direct: true });
+    assert.equal(route, 'proxy');
+    assert.equal(env[key], undefined);
+    assert.equal(env.npm_config_proxy, baseEnv[key]);
+    assert.equal(env.HTTPS_PROXY, baseEnv[key]);
+    assert.equal(env.npm_config_registry, undefined);
+  }
+  const modern = { HTTPS_PROXY: 'http://secure.example:8080', HTTP_PROXY: 'http://plain.example:8888' };
+  const { env } = buildDshNetworkEnvironment({ baseEnv: { ...modern, npm_config_all_proxy: 'http://old.example' } });
+  assert.deepEqual(env, modern);
 });
 
 test('DSH network route keeps proxy/registry precedence and does not mutate input env', () => {

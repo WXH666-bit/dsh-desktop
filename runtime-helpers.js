@@ -1,8 +1,10 @@
 'use strict';
 
-// Pure, dependency-free rules shared by the main process and node:test tests.
+// Rules shared by the main process and node:test tests.
 // Keep Electron objects and filesystem access out of this module so the state
 // rules can be checked without starting an Electron process.
+const semver = require('semver');
+const DSH_PACKAGE_NAME = '@deepseek-ai/dsh';
 
 const DEFAULT_SETTINGS = Object.freeze({
   loginItem: false,
@@ -56,36 +58,27 @@ function maskSensitiveText(value) {
     .replace(/([?&]token=)[^\s&#"'<>]*/gi, '$1[REDACTED]');
 }
 
+// npm recognises proxy and https-proxy. HTTP_PROXY and ALL_PROXY are standard
+// environment variables, but their npm_config_* counterparts trigger warnings.
+const LEGACY_NPM_PROXY = /^npm_config_(?:http|all)[_-]proxy$/i;
+
 function buildProxyEnvironment(proxyUrl, baseEnv = {}) {
   const env = { ...baseEnv };
-  const proxy = normalizeProxySetting(proxyUrl);
+  const inherited = findInheritedProxy(baseEnv);
+  for (const key of Object.keys(env)) {
+    if (LEGACY_NPM_PROXY.test(key)) delete env[key];
+  }
+  // Preserve the proxy route if an old alias was the user's only setting.
+  const proxy = normalizeProxySetting(proxyUrl) ||
+    (inherited && LEGACY_NPM_PROXY.test(inherited.key) && normalizeProxySetting(inherited.value));
   if (!proxy) return env;
-  const parsed = new URL(proxy);
-  const safeProxy = proxy;
-  env.HTTP_PROXY = safeProxy;
-  env.HTTPS_PROXY = safeProxy;
-  env.ALL_PROXY = safeProxy;
-  env.http_proxy = safeProxy;
-  env.https_proxy = safeProxy;
-  env.all_proxy = safeProxy;
-  env.npm_config_proxy = safeProxy;
-  env.npm_config_http_proxy = safeProxy;
-  env.npm_config_https_proxy = safeProxy;
-  env.npm_config_all_proxy = safeProxy;
-  env.NPM_CONFIG_PROXY = safeProxy;
-  env.NPM_CONFIG_HTTP_PROXY = safeProxy;
-  env.NPM_CONFIG_HTTPS_PROXY = safeProxy;
-  env.NPM_CONFIG_ALL_PROXY = safeProxy;
+  for (const key of INHERITED_PROXY_ENV_KEYS) env[key] = proxy;
   const noProxy = String(env.NO_PROXY || env.no_proxy || '').split(',').map((part) => part.trim()).filter(Boolean);
   for (const host of ['localhost', '127.0.0.1', '::1']) {
     if (!noProxy.includes(host)) noProxy.push(host);
   }
   env.NO_PROXY = noProxy.join(',');
   env.no_proxy = env.NO_PROXY;
-  // Keep this parsed value referenced so URL validation cannot be optimized
-  // away by future refactors; credentials remain in the child env only when
-  // the user explicitly configured them.
-  void parsed;
   return env;
 }
 
@@ -97,14 +90,17 @@ const INHERITED_PROXY_ENV_KEYS = Object.freeze([
   'HTTP_PROXY', 'http_proxy',
   'ALL_PROXY', 'all_proxy',
   'npm_config_proxy', 'NPM_CONFIG_PROXY',
-  'npm_config_https_proxy', 'NPM_CONFIG_HTTPS_PROXY',
-  'npm_config_http_proxy', 'NPM_CONFIG_HTTP_PROXY',
-  'npm_config_all_proxy', 'NPM_CONFIG_ALL_PROXY'
+  'npm_config_https_proxy', 'NPM_CONFIG_HTTPS_PROXY'
 ]);
 
 function findInheritedProxy(baseEnv = {}) {
   if (!baseEnv || typeof baseEnv !== 'object') return null;
   for (const key of INHERITED_PROXY_ENV_KEYS) {
+    const value = String(baseEnv[key] || '').trim();
+    if (value) return { key, value };
+  }
+  for (const key of Object.keys(baseEnv)) {
+    if (!LEGACY_NPM_PROXY.test(key)) continue;
     const value = String(baseEnv[key] || '').trim();
     if (value) return { key, value };
   }
@@ -142,7 +138,6 @@ function buildDshNetworkEnvironment(options = {}, maybeBaseEnv, maybeNpmRegistry
   const baseEnv = baseEnvCandidate && typeof baseEnvCandidate === 'object'
     ? baseEnvCandidate
     : {};
-  const env = { ...baseEnv };
   const proxyResultValue = resolved.proxyResult !== undefined
     ? resolved.proxyResult
     : (resolved.detectedProxyResult !== undefined
@@ -156,13 +151,14 @@ function buildDshNetworkEnvironment(options = {}, maybeBaseEnv, maybeNpmRegistry
   const explicitProxy = normalizeProxySetting(String(explicitValue || '').trim());
   const detectedProxy = normalizeProxySetting(String(proxyResult.proxy || resolved.detectedProxy || resolved.proxyUrl || '').trim());
   const selectedProxy = explicitProxy || detectedProxy || '';
+  const env = buildProxyEnvironment(selectedProxy, baseEnv);
   const inherited = findInheritedProxy(baseEnv);
   const registryValue = normalizeNpmRegistry(resolved.npmRegistry || resolved.registry);
   const npmRegistry = registryValue || NPM_REGISTRY_DEFAULT;
 
   if (selectedProxy) {
     return {
-      env: buildProxyEnvironment(selectedProxy, baseEnv),
+      env,
       route: 'proxy',
       source: explicitProxy ? '显式代理' : (proxyResult.source || proxyResult.mode || '探测代理'),
       proxy: selectedProxy,
@@ -770,11 +766,33 @@ function buildLauncherInvocation(launcher, args = [], {
 function buildNpxArgs(pinnedVersion, command = ['dsh', '--version'], { offline = true } = {}) {
   const version = String(pinnedVersion || '').trim();
   if (!isStrictSemver(version)) return [];
-  return ['--yes', offline ? '--offline' : '--prefer-offline', '--package', `@deepseek-ai/dsh@${version}`, ...command];
+  return ['--yes', offline ? '--offline' : '--prefer-offline', '--package', `${DSH_PACKAGE_NAME}@${version}`, ...command];
 }
 
-function buildNpxLatestArgs(command = ['dsh', '--version']) {
-  return ['--yes', '--prefer-online', '--package', '@deepseek-ai/dsh@latest', ...command];
+// A bare install resolves '*' and can report ETARGET for prerelease-only
+// packages when latest requires a newer Node. Check the tag before installing
+// and use that exact release even if the tag moves during the operation.
+async function resolveDshInstallPlan(target, npmJson) {
+  if (target !== 'global' && target !== 'npx') throw new Error('无效的 DSH 安装方式');
+  const release = await npmJson(['view', `${DSH_PACKAGE_NAME}@latest`, 'version', 'engines', '--json', '--prefer-online']);
+  // npm prints only the version string when the package has no engines field.
+  const version = typeof release === 'string' ? release : release?.version;
+  if (!semver.valid(version) || !isStrictSemver(version)) throw new Error('npm 未返回有效的 DSH 版本');
+  const range = release?.engines?.node;
+  if (range) {
+    if (typeof range !== 'string' || !semver.validRange(range)) throw new Error('DSH 声明的 Node.js 版本范围无效');
+    // Electron's embedded Node can differ from the one used by npm.cmd.
+    const { node } = await npmJson(['version', '--json']);
+    if (!semver.valid(node)) throw new Error('无法确认 npm 使用的 Node.js 版本');
+    if (!semver.satisfies(node, range)) {
+      throw new Error(`当前 Node.js 为 ${node}，DSH ${version} 要求 Node.js ${range}。请先升级 Node.js 后重试。`);
+    }
+  }
+  const spec = `${DSH_PACKAGE_NAME}@${version}`;
+  const args = target === 'global'
+    ? ['install', '-g', spec]
+    : ['--yes', '--prefer-online', '--package', spec, 'dsh', '--version'];
+  return { version, args };
 }
 
 // Desktop-managed DSH instances render inside Electron. Keep the browser
@@ -837,7 +855,7 @@ function isValidPinnedRuntimeManifest(manifest, schemaVersion = 1) {
     && typeof manifest === 'object'
     && !Array.isArray(manifest)
     && manifest.schemaVersion === schemaVersion
-    && manifest.package === '@deepseek-ai/dsh'
+    && manifest.package === DSH_PACKAGE_NAME
     && typeof manifest.pinnedVersion === 'string'
     && isStrictSemver(manifest.pinnedVersion);
 }
@@ -1017,7 +1035,8 @@ module.exports = {
   isExplicitServerCommand,
   parseCommandLine,
   buildNpxArgs,
-  buildNpxLatestArgs,
+  DSH_PACKAGE_NAME,
+  resolveDshInstallPlan,
   buildDshWebArgs,
   buildNpxDshWebArgs,
   parseDshThemePreference,

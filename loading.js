@@ -1,121 +1,125 @@
-/** 等待页脚本；只通过 textContent 写入主进程状态，避免把 stderr 当 HTML。 */
-(function () {
-  const $ = (id) => document.getElementById(id);
-  const phaseEl = $('phase');
-  const percentEl = $('percent');
-  const progressEl = $('progress');
-  const fillEl = $('progressFill');
-  const statusEl = $('status');
-  const detailEl = $('detail');
-  const elapsedEl = $('elapsed');
-  const countdownEl = $('countdown');
-  const choicesEl = $('choices');
-  const actionsEl = $('actions');
-  const authForm = $('authForm');
-  const choiceButtons = Array.from(document.querySelectorAll('[data-choice]'));
-  const phaseLabels = {
-    probe: 'PROBE',
-    'detect-proxy': 'DETECT PROXY',
-    'detect-managed': 'DETECT CACHE',
-    'detect-global': 'DETECT GLOBAL',
-    'choose-runtime': 'CHOOSE RUNTIME',
-    'install-global': 'INSTALL GLOBAL',
-    'prepare-npx': 'PREPARE NPX',
-    'launch-managed': 'LAUNCH',
-    'launch-global': 'LAUNCH GLOBAL',
-    'launch-npx': 'LAUNCH NPX',
-    'launch-custom': 'LAUNCH CUSTOM',
-    'wait-ready': 'WAIT READY',
-    'auth-required': 'AUTHENTICATION',
-    authenticate: 'AUTHENTICATING',
-    ready: 'READY',
-    error: 'ERROR'
-  };
-  let state = null;
-  let ticker = null;
-  let initialTimer = null;
-  let choosing = false;
+// 等待页只接收预加载脚本传来的状态，启动输出按纯文本显示。
+(() => {
+  const $ = id => document.getElementById(id);
+  const boot = $('dshBoot');
+  const whale = $('whale');
+  const steps = Array.from($('steps').children);
+  let greeting;
+  whale.addEventListener('click', () => {
+    if (whale.classList.contains('greeting')) return;
+    whale.classList.add('greeting');
+    greeting = setTimeout(() => whale.classList.remove('greeting'), 900);
+  });
 
-  function formatSeconds(ms) {
-    const seconds = Math.max(0, Math.floor(Number(ms || 0) / 1000));
-    if (seconds < 60) return `${seconds} 秒`;
-    const minutes = Math.floor(seconds / 60);
-    return `${minutes} 分 ${String(seconds % 60).padStart(2, '0')} 秒`;
+  function showSteps(local, active, label) {
+    steps[1].hidden = !local;
+    const labels = [local ? '检查运行环境' : '检测已有服务', '启动本地服务', '连接工作台'];
+    steps.forEach((step, index) => {
+      step.className = index < active ? 'done' : index === active ? 'active' : '';
+      if (index === active) step.setAttribute('aria-current', 'step');
+      else step.removeAttribute('aria-current');
+      step.lastElementChild.textContent = index === active ? label : labels[index];
+    });
+    if (active === 3) steps[2].lastElementChild.textContent = '已连接工作台';
   }
 
-  function setBodyState(next) {
-    document.body.classList.toggle('error', next.kind === 'error' || next.phase === 'error');
-    document.body.classList.toggle('choose', next.phase === 'choose-runtime');
+  const bridge = window.dshBridge;
+  const diagnostics = $('diagnostics');
+  const choices = Array.from($('choices').querySelectorAll('button'));
+  const authForm = $('authForm');
+  let state;
+  let local = false;
+
+  function formatSeconds(ms) {
+    const seconds = Math.max(0, Math.floor(ms / 1000));
+    return seconds < 60 ? seconds + ' 秒'
+      : Math.floor(seconds / 60) + ' 分 ' + String(seconds % 60).padStart(2, '0') + ' 秒';
   }
 
   function renderTiming() {
-    if (!state) return;
+    if (!state || $('timing').hidden) return;
     const now = Date.now();
-    const phaseStarted = Number.isFinite(state.phaseStartedAt) ? state.phaseStartedAt : now;
-    const elapsed = Math.max(Number(state.elapsedMs || 0), now - phaseStarted);
-    elapsedEl.textContent = `已用 ${formatSeconds(elapsed)}`;
-    if (state.timeoutMs > 0 && state.phase === 'wait-ready') {
-      const left = Math.max(0, state.timeoutMs - elapsed);
-      countdownEl.textContent = left > 0 ? `超时倒计时 ${formatSeconds(left)}` : '即将超时';
-    } else {
-      countdownEl.textContent = '';
-    }
+    const elapsed = Math.max(state.elapsedMs || 0, now - (state.phaseStartedAt || now));
+    const waiting = state.phase === 'wait-ready' && state.timeoutMs > 0;
+    diagnostics.hidden = !diagnostics.open && now - (state.startedAt || now) < 4000;
+    $('elapsed').textContent = '本步骤已用 ' + formatSeconds(elapsed);
+    $('countdown').textContent = waiting ? '超时剩余 ' + formatSeconds(state.timeoutMs - elapsed) : '';
   }
 
   function render(next) {
-    if (!next || typeof next !== 'object') return;
+    if (!next || !next.phase) return;
+    const previous = state;
     state = next;
-    if (initialTimer) { window.clearTimeout(initialTimer); initialTimer = null; }
-    const phase = String(next.phase || (next.kind === 'error' ? 'error' : 'probe'));
-    if (phase === 'choose-runtime') {
-      // A failed prepare returns to the same waiter. Re-arm both choices and
-      // hide stale error actions before rendering the chooser again.
-      choosing = false;
-      choiceButtons.forEach((item) => { item.disabled = false; });
-    }
-    const determinate = Number.isFinite(next.progress) && !next.indeterminate;
-    const progress = determinate ? Math.max(0, Math.min(100, Number(next.progress))) : null;
-    phaseEl.textContent = phaseLabels[phase] || phase.toUpperCase();
-    statusEl.textContent = String(next.text || '正在处理…');
-    detailEl.textContent = String(next.detail || '');
-    percentEl.textContent = progress === null ? '处理中' : `${Math.round(progress)}%`;
-    progressEl.classList.toggle('indeterminate', progress === null);
-    if (progress !== null) {
-      fillEl.style.width = `${progress}%`;
-      progressEl.setAttribute('aria-valuenow', String(Math.round(progress)));
-      progressEl.setAttribute('aria-valuetext', `${Math.round(progress)}%`);
+    const { phase, text, detail } = state;
+    const auth = phase === 'auth-required';
+    const choose = phase === 'choose-runtime';
+    const failed = phase === 'error';
+    const ready = phase === 'ready';
+    const notice = auth || choose || failed;
+    // 已有服务会直接进入认证或就绪阶段，不应显示本地启动成功。
+    if (phase === 'probe') local = false;
+    else if (!notice && !ready && phase !== 'authenticate') local = true;
+
+    boot.dataset.mood = ready ? 'ready' : failed ? 'puzzled' : 'waiting';
+    $('notice').hidden = !notice;
+    $('steps').hidden = notice;
+    $('choices').hidden = !choose;
+    $('actions').hidden = !(failed || auth);
+    authForm.hidden = !auth;
+    if (auth) $('authError').textContent = '';
+    if (choose) choices.forEach(button => { button.disabled = false; });
+
+    if (notice) {
+      $('message').textContent = text.split('\n')[0];
+      $('hint').hidden = failed || !detail;
+      $('hint').textContent = failed ? '' : detail;
+    } else if (ready) {
+      showSteps(local, 3);
+    } else if (phase === 'authenticate') {
+      showSteps(local, 2, '正在认证');
+    } else if (phase === 'wait-ready' || phase.startsWith('launch-')) {
+      // 创建进程后仍要等待服务响应，只有进入认证或连接成功才完成这一步。
+      showSteps(local, 1, '启动本地服务');
+    } else if (phase === 'prepare-npx' || phase === 'install-global') {
+      showSteps(local, 0, text);
     } else {
-      fillEl.style.width = '';
-      progressEl.removeAttribute('aria-valuenow');
-      progressEl.setAttribute('aria-valuetext', '处理中');
+      showSteps(local, 0, local ? '检查运行环境' : '检测已有服务');
     }
-    setBodyState(next);
-    authForm.hidden = phase !== 'auth-required';
-    const showChoices = phase === 'choose-runtime' && !choosing;
-    choicesEl.style.display = showChoices ? 'grid' : '';
-    actionsEl.style.display = phase === 'choose-runtime' ? 'none' : (next.kind === 'error' || phase === 'error' ? 'flex' : '');
-    renderTiming();
+
+    // 准备失败后主进程会立即再次请求选择。保留失败原因供用户查看。
+    const prepareError = choose && previous?.phase === 'error';
+    if (prepareError) {
+      $('hint').hidden = false;
+      $('hint').textContent = previous.text;
+    }
+    if (phase !== previous?.phase && notice) diagnostics.open = false;
+    diagnostics.querySelector('summary').textContent = failed || prepareError ? '查看错误详情' : '启动详情';
+    $('status').textContent = notice && text === $('message').textContent ? '' : text;
+    $('detail').textContent = prepareError ? previous.detail : (detail || '');
+    $('timing').hidden = notice || ready;
+    if (notice || ready) {
+      diagnostics.hidden = !(prepareError || (failed && (detail || $('status').textContent)));
+    } else {
+      renderTiming();
+    }
+    if (text !== previous?.text) $('announcement').textContent = text;
   }
 
-  choiceButtons.forEach((button) => {
+  choices.forEach(button => {
     button.addEventListener('click', async () => {
-      if (choosing || !window.dshBridge || typeof window.dshBridge.chooseRuntime !== 'function') return;
-      choosing = true;
-      choiceButtons.forEach((item) => { item.disabled = true; });
-      const choice = button.dataset.choice;
+      choices.forEach(item => { item.disabled = true; });
+      const pending = state;
       try {
-        const result = await window.dshBridge.chooseRuntime(choice);
-        if (!result || result.ok !== true) throw new Error(result && result.message ? result.message : '运行时选择未生效');
-        if (state) render({ ...state, phase: choice === 'global' ? 'install-global' : 'prepare-npx', kind: 'loading', text: choice === 'global' ? '正在安装全局 DSH…' : '正在准备固定 npx 版本…', detail: '', progress: null, indeterminate: true });
+        const result = await bridge.chooseRuntime(button.dataset.choice);
+        if (!result?.ok) throw new Error(result?.message || '运行方式选择失败');
+        // 下一步由主进程报告，避免用较晚返回的选择结果覆盖兼容性检查。
       } catch (error) {
-        choosing = false;
-        choiceButtons.forEach((item) => { item.disabled = false; });
-        if (state) render({ ...state, kind: 'error', phase: 'error', text: '运行时选择失败', detail: error && error.message ? error.message : String(error), progress: null, indeterminate: true });
+        if (pending === state) render({ phase: 'error', text: '运行方式选择失败', detail: error.message });
       }
     });
   });
 
-  authForm.addEventListener('submit', async (event) => {
+  authForm.addEventListener('submit', async event => {
     event.preventDefault();
     const button = $('authSubmit');
     if (button.disabled) return;
@@ -124,31 +128,29 @@
     const url = $('authUrl').value.trim();
     $('authUrl').value = '';
     try {
-      const result = await window.dshBridge.authenticate(url);
+      const result = await bridge.authenticate(url);
       if (!result?.ok) $('authError').textContent = result?.message || '认证未完成，请使用当前服务输出的地址重试。';
-    } catch { $('authError').textContent = '认证失败，请重试。'; }
-    finally { button.disabled = false; }
+    } catch {
+      $('authError').textContent = '认证失败，请重试。';
+    } finally {
+      button.disabled = false;
+    }
   });
 
-  $('retry').addEventListener('click', () => {
-    if (!window.dshBridge) return;
-    choosing = false;
-    choiceButtons.forEach((item) => { item.disabled = false; });
-    document.body.classList.remove('error', 'choose');
-    render({ kind: 'loading', phase: 'probe', progress: 5, indeterminate: false, text: '正在重新连接…', detail: '', startedAt: Date.now(), phaseStartedAt: Date.now(), elapsedMs: 0, timeoutMs: 0 });
-    void window.dshBridge.retryConnect();
+  $('retry').addEventListener('click', async () => {
+    $('authUrl').value = '';
+    diagnostics.open = false;
+    render({ phase: 'probe', text: '正在重新连接…', startedAt: Date.now() });
+    try { await bridge.retryConnect(); }
+    catch (error) { render({ phase: 'error', text: '重新连接失败', detail: error.message }); }
   });
-  $('cfg').addEventListener('click', () => { if (window.dshBridge) void window.dshBridge.openConfigFolder(); });
+  $('cfg').addEventListener('click', () => bridge.openConfigFolder());
 
-  if (window.dshBridge && typeof window.dshBridge.onStatus === 'function') {
-    window.dshBridge.onStatus(render);
-  }
-  initialTimer = window.setTimeout(() => {
-    if (!state) render({ kind: 'loading', phase: 'probe', progress: 5, indeterminate: false, text: '正在连接启动服务…', detail: '等待主进程状态', startedAt: Date.now(), phaseStartedAt: Date.now(), elapsedMs: 0, timeoutMs: 0 });
-  }, 1800);
-  ticker = window.setInterval(renderTiming, 250);
-  window.addEventListener('unload', () => {
-    if (ticker) window.clearInterval(ticker);
-    if (initialTimer) window.clearTimeout(initialTimer);
-  });
+  const unsubscribe = bridge.onStatus(render);
+  const ticker = setInterval(renderTiming, 1000);
+  window.addEventListener('pagehide', () => {
+    clearInterval(ticker);
+    clearTimeout(greeting);
+    unsubscribe();
+  }, { once: true });
 })();

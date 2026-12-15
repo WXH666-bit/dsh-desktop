@@ -37,7 +37,8 @@ const {
   isExplicitServerCommand,
   parseCommandLine,
   buildNpxArgs,
-  buildNpxLatestArgs,
+  DSH_PACKAGE_NAME,
+  resolveDshInstallPlan,
   buildDshWebArgs,
   buildNpxDshWebArgs,
   parseDshThemePreference,
@@ -53,7 +54,9 @@ const {
   formatChildFailure,
   buildLauncherInvocation,
   maskSensitiveText,
+  buildProxyEnvironment,
   buildDshNetworkEnvironment,
+  findInheritedProxy,
   validateSettingsPatch,
   parseWindowsProxyRegistry,
   determineUpdateCapability,
@@ -261,12 +264,7 @@ async function readWindowsSystemProxy() {
 // npm/Node proxy from being silently replaced by the app mirror.
 async function detectProxy() {
   // 1) 环境变量
-  const envProxy = process.env.HTTPS_PROXY || process.env.https_proxy
-    || process.env.HTTP_PROXY || process.env.http_proxy
-    || process.env.ALL_PROXY || process.env.all_proxy
-    || process.env.npm_config_proxy || process.env.NPM_CONFIG_PROXY
-    || process.env.npm_config_https_proxy || process.env.NPM_CONFIG_HTTPS_PROXY
-    || process.env.npm_config_http_proxy || process.env.NPM_CONFIG_HTTP_PROXY;
+  const envProxy = findInheritedProxy(process.env)?.value;
   if (envProxy && (await testProxy(envProxy))) return { proxy: envProxy, source: '环境变量' };
   // 2) Windows 注册表里的系统代理
   if (process.platform === 'win32') {
@@ -1092,6 +1090,8 @@ function consumeInternalLoadingNavigation(win, u) {
 }
 
 async function loadInternalLoadingPage(win) {
+  // 重试或从目标页面返回时，新等待页会重新订阅，不能重放上一页的成功或错误状态。
+  lastConnectionStatus = null;
   const scope = beginInternalLoadingNavigation(win);
   try {
     return await win.loadFile(path.join(__dirname, 'loading.html'));
@@ -1188,10 +1188,9 @@ function createTrayImage() {
 
 // ---------------- DSH 服务管理 ----------------
 let serverProc = null;
-const DSH_PACKAGE_NAME = '@deepseek-ai/dsh';
 const NPX_MANIFEST_SCHEMA_VERSION = 1;
 const NPX_MANIFEST_PATH = path.join(app.getPath('userData'), 'dsh-runtime-manifest.json');
-let dshRuntimeEnv = { ...process.env };
+let dshRuntimeEnv = buildProxyEnvironment('', process.env);
 let dshNetworkRoute = 'unknown';
 let dshNetworkSource = '沿用环境/默认网络';
 
@@ -1437,9 +1436,9 @@ function resolveNpxLauncher() {
   return '';
 }
 
-async function runNpx(args, timeoutMs = 120000, { track = true } = {}) {
-  const launcher = resolveNpxLauncher();
-  if (!launcher) return { error: new Error('PATH 中未找到 npx'), launcher: '' };
+async function runDshTool(tool, args, timeoutMs = 120000, { track = true } = {}) {
+  const launcher = tool === 'npm' ? resolveNpmLauncher() : resolveNpxLauncher();
+  if (!launcher) return { error: new Error(`PATH 中未找到 ${tool}`), launcher: '' };
   if (app.isQuitting) return { error: new Error('应用正在退出'), launcher };
   let child;
   try {
@@ -1453,23 +1452,33 @@ async function runNpx(args, timeoutMs = 120000, { track = true } = {}) {
     return { error, launcher };
   }
   if (track !== false) trackDshHelperProc(child);
+  const result = await waitForChild(child, timeoutMs);
+  return {
+    ...result,
+    launcher,
+    stdout: trimTail(child.__dshStdout || '', 2400),
+    stderr: trimTail(child.__dshStderr || '', 2400)
+  };
+}
+
+async function queryNpmJson(args) {
+  const result = await runDshTool('npm', args, Math.min(120000, dshOperationTimeoutMs()));
+  if (app.isQuitting) throw new Error('应用正在退出');
+  const label = args[0] === 'view' ? 'DSH 最新版本' : 'npm 使用的 Node.js 版本';
+  if (result.error || result.code !== 0) {
+    throw new Error(`查询${label}失败：${formatChildFailure({ ...result, error: result.error?.message })}`);
+  }
   try {
-    const result = await waitForChild(child, timeoutMs);
-    return {
-      ...result,
-      launcher,
-      stdout: trimTail(child.__dshStdout || '', 2400),
-      stderr: trimTail(child.__dshStderr || '', 2400)
-    };
-  } finally {
-    // Keep a still-live helper visible to quit cleanup; close removes it.
+    return JSON.parse(result.stdout);
+  } catch {
+    throw new Error(`查询${label}失败，npm 未返回有效的 JSON`);
   }
 }
 
 async function detectPinnedNpxDsh() {
   const manifest = readNpxManifest();
   if (!manifest) return { found: false, version: '', launcher: '', detail: '未找到已缓存的固定 npx 版本' };
-  const result = await runNpx(buildNpxArgs(manifest.pinnedVersion), 30000);
+  const result = await runDshTool('npx', buildNpxArgs(manifest.pinnedVersion), 30000);
   const actualVersion = parseDshVersion(result.stdout || '');
   if (result.error || result.code !== 0 || actualVersion !== manifest.pinnedVersion) {
     return { found: false, version: manifest.pinnedVersion, launcher: result.launcher, detail: formatChildFailure({
@@ -1520,7 +1529,7 @@ function writeNpxManifestAtomically(manifest) {
 }
 
 async function verifyNpxCandidate(version, { track = false } = {}) {
-  const result = await runNpx(buildNpxArgs(version, ['dsh', '--version']),
+  const result = await runDshTool('npx', buildNpxArgs(version, ['dsh', '--version']),
     Math.max(120000, (Number(config.serverTimeout) || 600) * 1000), { track });
   const actualVersion = parseDshVersion(result.stdout || '');
   if (result.error || result.code !== 0 || actualVersion !== version) {
@@ -1534,10 +1543,10 @@ async function verifyNpxCandidate(version, { track = false } = {}) {
   return { launcher: result.launcher, version };
 }
 
-async function prepareNpxDsh() {
+async function prepareNpxDsh(plan) {
   // First use must resolve a concrete candidate online.  The candidate is
   // then checked again with an exact offline request before touching disk.
-  const result = await runNpx(buildNpxLatestArgs(['dsh', '--version']),
+  const result = await runDshTool('npx', plan.args,
     Math.max(120000, (Number(config.serverTimeout) || 600) * 1000), { track: true });
   if (app.isQuitting) throw new Error('应用正在退出');
   const version = parseDshVersion(result.stdout || '');
@@ -1549,6 +1558,7 @@ async function prepareNpxDsh() {
       error: result.error && result.error.message
     })}`);
   }
+  if (version !== plan.version) throw new Error(`npx 返回 DSH ${version}，与目标版本 ${plan.version} 不符`);
   await verifyNpxCandidate(version, { track: true });
   if (app.isQuitting) throw new Error('应用正在退出');
   writeNpxManifestAtomically({
@@ -1569,11 +1579,11 @@ function resolveNpmLauncher() {
   return '';
 }
 
-async function installGlobalDsh() {
+async function installGlobalDsh(plan) {
   const npm = resolveNpmLauncher();
   if (!npm) throw new Error('PATH 中未找到 npm，无法安装全局 DSH');
   if (app.isQuitting) throw new Error('应用正在退出');
-  const child = spawnObserved(npm, ['install', '-g', DSH_PACKAGE_NAME], {
+  const child = spawnObserved(npm, plan.args, {
     cwd: config.serverCwd || app.getPath('home'),
     stdio: ['ignore', 'pipe', 'pipe'],
     detached: process.platform !== 'win32',
@@ -1599,6 +1609,7 @@ async function installGlobalDsh() {
   const global = await detectGlobalDsh({ track: true });
   if (app.isQuitting) throw new Error('应用正在退出');
   if (!global.found) throw new Error(`全局 DSH 安装完成但验证失败：${global.detail || 'dsh --version 失败'}`);
+  if (global.version !== plan.version) throw new Error(`已安装 DSH ${plan.version}，但 PATH 中的 dsh 仍为 ${global.version}`);
   return global;
 }
 
@@ -1796,7 +1807,7 @@ function createWindow() {
     minWidth: config.minWidth,
     minHeight: config.minHeight,
     title: config.windowTitle,
-    backgroundColor: '#0b1220', // 深色底，避免启动白屏闪烁
+    backgroundColor: nativeTheme.shouldUseDarkColors ? '#1d1e20' : '#eeeff1',
     icon: getIconPath(),
     show: false,
     autoHideMenuBar: process.platform !== 'darwin',
@@ -2060,9 +2071,12 @@ async function prepareChosenRuntime(choice, report) {
   const releaseReservation = () => releaseDshOperationReservation(reservation);
   try {
     if (app.isQuitting) throw new Error('应用正在退出');
+    report(choice === 'global' ? 'install-global' : 'prepare-npx', '正在检查 DSH 与 Node.js 的兼容性…', { indeterminate: true });
+    const plan = await resolveDshInstallPlan(choice, queryNpmJson);
+    if (app.isQuitting || dshUpdateReservation !== reservation) throw new Error('应用正在退出');
     if (choice === 'global') {
       report('install-global', '正在安装全局 DSH…', { indeterminate: true });
-      const global = await installGlobalDsh();
+      const global = await installGlobalDsh(plan);
       if (app.isQuitting || dshUpdateReservation !== reservation) throw new Error('应用正在退出');
       const persisted = persistRuntimeChoice('global', userSettings.serverMode);
       if (!persisted.ok) log('全局 DSH 已准备，但运行时选择未记住:', persisted.message || '保存失败');
@@ -2070,7 +2084,7 @@ async function prepareChosenRuntime(choice, report) {
     }
     if (choice === 'npx') {
       report('prepare-npx', '正在准备固定 npx 版本…', { indeterminate: true });
-      const npx = await prepareNpxDsh();
+      const npx = await prepareNpxDsh(plan);
       if (app.isQuitting || dshUpdateReservation !== reservation) throw new Error('应用正在退出');
       const persisted = persistRuntimeChoice('npx', userSettings.serverMode);
       if (!persisted.ok) log('npx DSH 已准备，但运行时选择未记住:', persisted.message || '保存失败');
@@ -2481,16 +2495,20 @@ function openSettingsWindow() {
     return;
   }
   settingsWindow = null;
+  const { width, height } = screen.getPrimaryDisplay().workAreaSize;
   const win = new BrowserWindow({
-    width: 540,
-    height: 820,
+    width: Math.min(540, width),
+    height: Math.min(584, height),
+    show: false,
+    frame: false,
+    transparent: true,
     resizable: false,
     minimizable: false,
     maximizable: false,
+    fullscreenable: false,
     title: 'DS Harness 设置',
-    backgroundColor: '#0b1220',
+    backgroundColor: '#00000000',
     icon: getIconPath(),
-    autoHideMenuBar: process.platform !== 'darwin',
     webPreferences: {
       preload: path.join(__dirname, 'settings-preload.js'),
       contextIsolation: true,
@@ -2500,6 +2518,8 @@ function openSettingsWindow() {
     }
   });
   settingsWindow = win;
+  if (process.platform !== 'darwin') win.removeMenu();
+  win.once('ready-to-show', () => focusWindow(win));
   win.webContents.on('will-navigate', (event, u) => handleSettingsNavigation(event, u, win));
   win.webContents.on('will-redirect', (event, u) => handleSettingsNavigation(event, u, win));
   win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
@@ -2610,7 +2630,7 @@ async function detectDshRuntime({ allowDshUpdate = false } = {}) {
 }
 
 // 全局更新 DSH；使用已解析的 npm launcher 与专用代理环境，不经 shell。
-function updateGlobalDsh(onData, onDone, reservation = null) {
+function updateGlobalDsh(plan, onData, onDone, reservation = null) {
   if (app.isQuitting) {
     onDone(false, '应用正在退出');
     return null;
@@ -2650,7 +2670,7 @@ function updateGlobalDsh(onData, onDone, reservation = null) {
       complete(false, '应用正在退出');
       return null;
     }
-    proc = spawnObserved(npm, ['install', '-g', DSH_PACKAGE_NAME], {
+    proc = spawnObserved(npm, plan.args, {
       cwd: app.getPath('home'),
       detached: process.platform !== 'win32',
       env: dshRuntimeEnv
@@ -2662,7 +2682,9 @@ function updateGlobalDsh(onData, onDone, reservation = null) {
       if (!timedOut) complete(false, e && e.message ? e.message : String(e));
     });
     proc.once('close', (code) => {
-      if (!timedOut) complete(code === 0, `退出码 ${code}`);
+      if (timedOut) return;
+      if (code === 0) complete(true, `全局 DSH 已更新至 ${plan.version}，请重启应用后生效`);
+      else complete(false, `退出码 ${code}`);
     });
     timer = setTimeout(() => {
       if (timedOut) return;
@@ -2686,7 +2708,7 @@ function updateGlobalDsh(onData, onDone, reservation = null) {
 // exact offline verification succeeds. Both the online candidate process and
 // the offline verification process are assigned to dshUpdateProc in turn, so
 // the shared update lock and quit cleanup can stop either one.
-function updateNpxDsh(onData, onDone, reservation = null) {
+function updateNpxDsh(plan, onData, onDone, reservation = null) {
   if (app.isQuitting) {
     onDone(false, '应用正在退出');
     return null;
@@ -2825,7 +2847,7 @@ function updateNpxDsh(onData, onDone, reservation = null) {
     });
   };
 
-  const first = spawnStep(buildNpxLatestArgs(['dsh', '--version']), (result) => {
+  const first = spawnStep(plan.args, (result) => {
     if (!dshUpdating || dshUpdateCompletion !== complete) return;
     const candidate = parseDshVersion(result.stdout || '');
     if (result.error || result.code !== 0 || !candidate) {
@@ -2835,6 +2857,10 @@ function updateNpxDsh(onData, onDone, reservation = null) {
         stderr: result.stderr || '',
         error: result.error && result.error.message
       })}`);
+      return;
+    }
+    if (candidate !== plan.version) {
+      complete(false, `npx 返回 DSH ${candidate}，与目标版本 ${plan.version} 不符`);
       return;
     }
     startOfflineVerification(candidate);
@@ -2924,11 +2950,16 @@ ipcMain.handle('app:get-version', (e) => {
 // 设置相关
 ipcMain.handle('settings:get', (e) => {
   requireAuthorizedFrame(e, 'settings');
+  // The selected local runtime may differ from the service already in the window.
+  const connected = connectionCurrentPhase === 'ready' && hasLiveWebContents(mainWindow)
+    && isTargetPageUrl(mainWindow.webContents.getURL());
+  const launch = isChildProcessRunning(serverProc) ? serverProc.__dshLaunchSpec : null;
   return {
     ok: true,
     settings: { ...userSettings },
     runtimePreference,
-    connectionSource: currentConnectionSource,
+    connectionSource: connected ? currentConnectionSource : '',
+    connectionVersion: connected && launch?.kind === currentConnectionSource ? launch.version || '' : '',
     loginItemActual: getLoginItemStatus(),
     closeToTrayLegacy: config.closeToTray // 兼容提示：config.json 的旧字段已由设置界面取代
   };
@@ -3015,7 +3046,7 @@ ipcMain.handle('dsh:detect', async (e) => {
   requireAuthorizedFrame(e, 'settings');
   return detectDshRuntime();
 });
-ipcMain.handle('dsh:update:start', async (e) => {
+ipcMain.handle('dsh:update:start', async (e, confirmedTarget) => {
   requireAuthorizedFrame(e, 'settings');
   const lock = getUpdateOperationLock('dsh');
   if (!lock.ok) return { started: false, message: lock.message, retryable: !!lock.retryable };
@@ -3052,7 +3083,7 @@ ipcMain.handle('dsh:update:start', async (e) => {
     // The helper is intentionally defensive, but keep the IPC boundary safe
     // if an unexpected environment value escapes it.  Unknown means inherit;
     // it must never be converted into an npm mirror route here.
-    dshRuntimeEnv = { ...process.env };
+    dshRuntimeEnv = buildProxyEnvironment('', process.env);
     dshNetworkRoute = 'unknown';
     dshNetworkSource = '沿用环境/默认网络';
     log('DSH 更新网络策略失败，沿用环境/默认网络:', maskSensitiveText(networkError && networkError.message ? networkError.message : String(networkError)));
@@ -3097,6 +3128,21 @@ ipcMain.handle('dsh:update:start', async (e) => {
     };
   }
 
+  // In auto mode an external install/removal can change the target while the
+  // confirmation dialog is open. Never update a different runtime silently.
+  if (target !== confirmedTarget) {
+    releaseReservation();
+    return { started: false, message: '本地运行环境已变化，请重新确认更新目标。' };
+  }
+
+  let plan;
+  try {
+    plan = await resolveDshInstallPlan(target, queryNpmJson);
+  } catch (error) {
+    releaseReservation();
+    return { started: false, target, message: maskSensitiveText(error.message) };
+  }
+
   // No await follows this check before the synchronous update function
   // chooses/spawns its first child.  A successful settings write observed in
   // any earlier continuation therefore cancels the old target in time.
@@ -3118,6 +3164,7 @@ ipcMain.handle('dsh:update:start', async (e) => {
   try {
     const update = target === 'npx' ? updateNpxDsh : updateGlobalDsh;
     const proc = update(
+      plan,
       (chunk) => {
         if (hasLiveWebContents(win)) {
           try { win.webContents.send('dsh-update-log', chunk); } catch { /* ignore */ }
