@@ -80,6 +80,14 @@ npm start       # 启动桌面壳
 
 ## 打包分发
 
+### GitHub Actions
+
+更新 `package.json` 和 `package-lock.json` 的版本并推送到 `main` 后，在 [Build & Release](https://github.com/WXH666-bit/dsh-desktop/actions/workflows/build.yml) 选择 **Run workflow**。默认只构建，安装包可在该次运行的 Artifacts 中下载，保留 7 天。勾选发布选项会用本次提交创建新版本标签和 [GitHub Release](https://github.com/WXH666-bit/dsh-desktop/releases)。
+
+也可以直接推送与版本号一致的标签（如 `v1.2.6`）触发发布。两种方式任选一种。Windows、macOS 和 Linux 均通过测试和打包后，工作流才会统一发布安装包和自动更新文件。
+
+### 本地打包
+
 ```bash
 npm run dist:win     # Windows：安装包(NSIS) + 便携版(portable)，输出到 release/
 npm run dist:mac     # macOS：dmg + zip（x64 + arm64；当前未签名构建不启用自动更新）

@@ -1,29 +1,70 @@
 name: Build & Release
 
-# 推送 v* 标签时触发：构建三平台安装包并发布 GitHub Release
 on:
   push:
     tags:
       - 'v*'
-  # 也支持手动触发（仅构建，不发布）
   workflow_dispatch:
+    inputs:
+      publish:
+        description: 从 main 发布到 GitHub Release（使用 package.json 中的新版本号）
+        type: boolean
+        default: false
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
+  version:
+    runs-on: ubuntu-24.04
+    outputs:
+      tag: ${{ steps.version.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: Check release version
+        id: version
+        env:
+          PUBLISH: ${{ inputs.publish }}
+        run: |
+          tag="v$(jq -er .version package.json)"
+          if [[ "$GITHUB_REF_TYPE" == tag && "$GITHUB_REF_NAME" != "$tag" ]]; then
+            echo "::error::Tag $GITHUB_REF_NAME does not match package.json ($tag)"
+            exit 1
+          fi
+          if [[ "$PUBLISH" == true ]]; then
+            if [[ "$GITHUB_REF" != refs/heads/main ]]; then
+              echo "::error::Manual publishing is only available from main"
+              exit 1
+            fi
+            existing=$(git ls-remote --refs origin "refs/tags/$tag")
+            if [[ -n "$existing" ]]; then
+              echo "::error::$tag already exists. Bump the version before publishing."
+              exit 1
+            fi
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
   build:
+    needs: version
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, macos-latest, ubuntu-latest]
+        include:
+          - os: windows-latest
+            platform: win
+          - os: macos-latest
+            platform: mac
+          - os: ubuntu-24.04
+            platform: linux
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
-
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v7
         with:
-          node-version: 22
+          persist-credentials: false
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
           cache: npm
 
       - name: Install dependencies
@@ -32,45 +73,61 @@ jobs:
       - name: Test
         run: npm test
 
-      # Linux 下 electron-builder 需要
       - name: Prepare Linux build tools
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y icnsutils graphicsmagick
 
-      - name: Build (Windows)
-        if: runner.os == 'Windows'
-        run: npx electron-builder --win nsis portable --publish never
+      - name: Package app
+        run: npm run dist:${{ matrix.platform }} -- --publish never
 
-      - name: Build (macOS)
-        if: runner.os == 'macOS'
-        run: npx electron-builder --mac dmg zip --x64 --arm64 --publish never
-
-      - name: Build (Linux)
-        if: runner.os == 'Linux'
-        run: npx electron-builder --linux AppImage deb --publish never
-
-      # 手动触发或无标签推送时，仅上传为 workflow artifacts
-      - name: Upload artifacts
-        if: github.event_name != 'push' || !startsWith(github.ref, 'refs/tags/')
-        uses: actions/upload-artifact@v4
+      - name: Upload packages and update metadata
+        uses: actions/upload-artifact@v7
         with:
-          name: dist-${{ matrix.os }}
-          path: release/**
-          if-no-files-found: ignore
-
-      # 打 tag 时发布 Release 并附上产物
-      - name: Release
-        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')
-        uses: softprops/action-gh-release@v2
-        with:
-          generate_release_notes: true
-          files: |
+          name: dist-${{ matrix.platform }}
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+          path: |
             release/*.exe
-            release/*.exe.blockmap
             release/*.dmg
-            release/*.dmg.blockmap
             release/*.zip
-            release/*.zip.blockmap
             release/*.AppImage
             release/*.deb
+            release/*.blockmap
             release/latest*.yml
+
+  release:
+    needs: [version, build]
+    if: github.event_name == 'push' || inputs.publish
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: dist-*
+          merge-multiple: true
+          path: release
+
+      - name: Publish all platforms in one release
+        working-directory: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.version.outputs.tag }}
+        run: |
+          app="dsh-desktop-${TAG#v}"
+          for file in "$app"-{nsis,portable}-x64.exe "$app"-nsis-x64.exe.blockmap \
+                      "$app"-mac-dmg-{x64,arm64}.dmg "$app"-mac-{x64,arm64}.zip \
+                      "$app"-linux-appimage-x86_64.AppImage "$app"-linux-deb-amd64.deb \
+                      latest{,-mac,-linux}.yml; do
+            if [[ ! -s "$file" ]]; then
+              echo "::error::Missing release file: $file"
+              exit 1
+            fi
+          done
+          args=(--target "$GITHUB_SHA")
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            args=(--verify-tag)
+          fi
+          gh release create "$TAG" ./* --repo "$GITHUB_REPOSITORY" \
+            --title "$TAG" --generate-notes "${args[@]}"
