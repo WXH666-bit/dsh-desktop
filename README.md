@@ -1,136 +1,176 @@
-# DS Harness 桌面版（dsh-desktop）
+# DS Harness Desktop (dsh-desktop)
 
-给 [DS Harness (DSH)](https://github.com/deepseek-ai/deepseek-harness) Web UI 套一层**原生桌面壳**：
+**English** | [简体中文](./README.zh-CN.md)
 
-- 双击图标即可使用，独立窗口、独立任务栏图标、无地址栏浏览器痕迹
-- 本质仍是浏览器内核（Electron 内嵌 Chromium）渲染 Web 界面，**后端零改动**
-- 可自动拉起本地 `dsh web` 服务，等就绪后进入主界面；远程部署只改一个 URL
+Run the [DS Harness (DSH)](https://github.com/deepseek-ai/deepseek-harness) web UI in a desktop window on Windows, macOS, or Linux. [Download the latest release](https://github.com/WXH666-bit/dsh-desktop/releases/latest).
 
+- Launch DS Harness from its own app icon and work in a dedicated window without a browser address bar.
+- Electron renders the web UI using Chromium. The DSH backend stays unchanged.
+- Let the app start a local `dsh web` service, or set `targetUrl` to connect to a remote deployment.
+
+```text
+Open DS Harness
+       │
+       ▼
+Check the target URL ──── DSH is already running ────┐
+       │                                             │
+       ▼                                             │
+Start local DSH if needed and enabled                │
+       │                                             │
+       ▼                                             ▼
+Wait for the service ──────────────────▶ Authenticate if needed
+                                                     │
+                                                     ▼
+                                           Open the DSH web UI
 ```
-┌─────────────┐     ┌──────────────────────────┐     ┌───────────────────┐
-│ 双击桌面图标 │ ──▶ │ Electron 桌面壳（本项目） │ ──▶ │ DSH Web UI        │
-│ (DS Harness) │     │ · 自动启动 dsh web(可选)  │     │ http://127.0.0.1:3080 │
-└─────────────┘     │ · 等待服务就绪            │     │ 或远程部署地址     │
-                    │ · 独立窗口渲染 Web 界面    │     └───────────────────┘
-                    └──────────────────────────┘
-```
 
-## 目录结构
+## Project structure
 
-```
+```text
 dsh-desktop/
-├── main.js        # Electron 主进程（窗口、服务管理、托盘、菜单）
-├── preload.js     # 预加载桥接（等待页 ↔ 主进程）
-├── loading.html   # 启动等待页（服务未就绪时的过渡界面）
-├── loading.css    # 启动页明暗主题与鲸鱼娘动画
-├── loading.js     # 连接状态、认证和启动方式选择
-├── runtime-helpers.js # 主进程与测试共用的纯状态/格式校验规则
-├── config.json    # 核心配置（改这里即可适配你的部署）
+├── main.js                # Electron main process, windows, services, tray and menus
+├── preload.js             # Bridge between the startup screen and the main process
+├── loading.html           # Startup screen shown while connecting
+├── loading.css            # Light and dark themes, plus mascot animations
+├── loading.js             # Connection state, authentication and launch options
+├── runtime-helpers.js     # Runtime selection and validation shared with tests
+├── config.json            # Deployment and window defaults
 ├── assets/
-│   ├── icon.png   # 应用图标（打包时自动生成各平台格式）
-│   └── loading-mascot.png # 等待页鲸鱼娘母版（RGBA）
-└── package.json   # 依赖与打包配置（electron-builder）
+│   ├── icon.png           # In-app icon
+│   └── loading-mascot.png # Original whale mascot artwork (RGBA)
+└── package.json           # Dependencies and electron-builder configuration
 ```
 
-## 快速开始（本地运行）
+## Run locally
 
-桌面端开发需要 Node.js ≥ 22.12.0（[下载](https://nodejs.org/)）。本地 DSH 另有版本要求，以目标包的 `engines.node` 为准。首次启动时，等待页会让你选择全局安装或下载到 npx 缓存。
+To develop the desktop app, install [Node.js](https://nodejs.org/) 22.12.0 or later. Each DSH release has its own Node.js requirements, listed in the package’s `engines.node` field.
+
+From the project root, run the following commands.
 
 ```bash
-npm install     # 安装 Electron 与打包工具
-npm start       # 启动桌面壳
+npm install     # Install Electron and the build tools
+npm start       # Start the desktop app
 ```
 
-启动页按实际连接步骤显示进度。点击鲸鱼娘可以和她打招呼。动画遵循系统的减少动态效果偏好，服务就绪后直接进入工作台。等待超过 4 秒时可展开“启动详情”查看当前步骤和用时。
+The startup screen shows the steps needed for your connection. Click the whale mascot to say hello. Animations respect your system’s reduced motion setting. The app opens the workspace as soon as DSH is ready. If startup takes more than four seconds, expand **Startup details** (启动详情) to see the current step and elapsed time.
 
-启动时先探测目标、代理和可复用运行时。自动模式优先沿用已记录的偏好。没有偏好时，优先使用已验证的固定 npx 版本，其次使用全局 dsh。
+**Choosing a local installation**
 
-首次安装或点击“更新 DSH”时，桌面端通过 `npm view @deepseek-ai/dsh@latest version engines --json --prefer-online` 查询目标版本，并用 `npm version --json` 获取 npm 实际使用的 Node.js 版本。版本不兼容时会显示当前版本和所需范围，保留已有 DSH。兼容时按当前方式安装对应的精确版本，重启应用后生效。npx 模式还会用 `--offline` 验证版本，再写入 userData 清单。正常启动仍使用固定版本离线运行。
+The app checks the target URL, proxy settings, and available DSH installations. If it needs to start DSH and cannot find a suitable installation, it offers two options.
 
-> 全局安装会执行 `npm install -g @deepseek-ai/dsh@<version>`，可能需要权限并影响系统其他调用。缓存选项不安装全局命令。若 DSH 在就绪前退出，等待页会显示退出码、stderr 尾部和文件路径（包括 `~/.dsh` 配置错误）。
+- **Install globally** (安装到全局) runs `npm install -g @deepseek-ai/dsh@<version>`. This may require administrator privileges and affects other programs that use the global `dsh` command.
+- **Download to the npx cache** (下载到 npx 缓存) keeps a pinned version in the user’s cache without installing a global command.
 
-在设置页点击“更新代理”或“npm 镜像”即可编辑地址，留空并保存可恢复默认值。npm 镜像默认为 `https://registry.npmmirror.com`，只影响无代理直连时的 DSH 下载。检测到或继承代理时保留代理，不由应用覆盖 registry。代理探测失败且无法确认直连时沿用环境/默认网络，不会擅自注入镜像。
+Automatic mode tries your saved preference first. If you have no preference, it looks for a verified, pinned npx version before trying the global installation.
 
-## 配置说明（config.json）
+**Installing and updating DSH**
 
-| 字段 | 默认值 | 说明 |
-|------|--------|------|
-| `targetUrl` | `http://127.0.0.1:3080` | DSH Web UI 地址。远程部署填服务器地址（如 `https://dsh.example.com`） |
-| `autoStartServer` | `true` | 目标为本机地址且未就绪时，自动执行 `serverCommand`。远程部署可设 `false` |
-| `serverCommand` | `npx -y @deepseek-ai/dsh web`（旧默认） | 仅当改为明确的自定义命令时覆盖运行时选择；旧默认字符串会迁移到 auto，不会阻塞缓存/全局策略 |
-| `serverCwd` | `""` | 服务工作目录，默认用户主目录 |
-| `serverTimeout` | `600` | 等待服务就绪的上限（秒） |
-| `windowTitle` | `DS Harness` | 窗口标题 |
-| `width` / `height` | `1400` / `900` | 首次启动窗口尺寸（之后记忆用户调整） |
-| `minWidth` / `minHeight` | `960` / `600` | 窗口最小尺寸 |
-| `zoomLevel` | `0` | 页面缩放，`1` = 120%，`-1` ≈ 83% |
-| `userAgent` | `"auto"` | `"auto"` 隐藏 Electron 标识；空字符串用默认；或填自定义 UA |
-| `closeToTray` | `false` | （旧字段）默认关闭行为；现在可在托盘右键「设置」中切换，用户选择保存在 userData/settings.json |
-| `allowDevtools` | `true` | 是否允许 F12 开发者工具，对外分发建议 `false` |
+On first install or when you select **Update DSH** (更新 DSH), the app runs `npm view @deepseek-ai/dsh@latest version engines --json --prefer-online` to get the target version and its requirements. It uses `npm version --json` to check which Node.js version npm actually runs.
 
-用户设置（保存在 userData/settings.json）还包括启动方式、更新代理，以及 `npmRegistry`（无代理直连时使用的 npm 镜像；仅影响 DSH 的 npm/npx 下载）。
+If the versions are incompatible, the app shows the current Node.js version and the required range, leaving your existing DSH installation intact. Otherwise it installs the exact DSH version using the selected method. Restart the app to use an updated version.
 
-配置文件位置：
+In npx mode, the app verifies the downloaded version with `--offline` before recording it in the manifest under `userData`. Subsequent launches use that pinned version offline.
 
-- 开发运行：项目根目录 `config.json`
-- 安装版：安装目录的 `resources/config.json`（菜单「帮助 → 打开配置文件所在目录」可直达）
-- 便携版：exe 同目录 `config.json`
+If DSH exits before it is ready, the startup screen shows the exit code, the end of the standard error output, and any file paths reported by DSH, including configuration errors under `~/.dsh`.
 
-改完配置重启应用生效。
+**Network settings**
 
-## 打包分发
+In **Settings** (设置), select **Update proxy** (更新代理) or **npm registry** (npm 镜像) to edit the address. Clear the field and save to restore the default.
+
+The default registry mirror is `https://registry.npmmirror.com`. It applies only to direct DSH downloads through npm or npx. If the app detects or inherits a proxy, it keeps that proxy and leaves the registry unchanged. If it cannot confirm a direct connection, it keeps the existing network settings.
+
+## Configuration (`config.json`)
+
+| Field | Default | Description |
+| --- | --- | --- |
+| `targetUrl` | `http://127.0.0.1:3080` | URL of the DSH web UI. For a remote deployment, enter the server URL, such as `https://dsh.example.com`. |
+| `autoStartServer` | `true` | Start DSH when the target is local and the service is unavailable. Set this to `false` for a remote deployment. |
+| `serverCommand` | `npx -y @deepseek-ai/dsh web --no-open` | Both the default command and the older form without `--no-open` respect your launch preference. A custom command overrides it. |
+| `serverCwd` | `""` | Working directory for the service. An empty value uses your home directory. |
+| `serverTimeout` | `600` | Maximum time in seconds to wait for the service to become ready. |
+| `windowTitle` | `DS Harness` | Window title. |
+| `width` / `height` | `1400` / `900` | Initial window size. The app remembers subsequent changes. |
+| `minWidth` / `minHeight` | `960` / `600` | Minimum window size. |
+| `zoomLevel` | `0` | Page zoom. `0` gives 100%, `1` gives 120%, and `-1` gives about 83%. |
+| `userAgent` | `"auto"` | `"auto"` removes the Electron identifier. Use `""` for the default user agent or supply a custom string. |
+| `closeToTray` | `false` | Legacy field. Choose **Quit app** (退出应用) or **Minimize to tray** (最小化到托盘) in Settings. The app saves the choice as `closeAction` in `userData/settings.json`. |
+| `allowDevtools` | `true` | Allow F12 to open Developer Tools. Consider setting this to `false` for distribution. |
+
+The app also stores the launch method, update proxy, and `npmRegistry` in `userData/settings.json`. The registry setting only affects direct npm and npx downloads of DSH.
+
+**Where to find `config.json`**
+
+- **Development** — `config.json` in the project root
+- **Installed app** — `resources/config.json` under the installation directory
+- **Portable app** — `config.json` next to the executable
+
+Use **Help → Open configuration folder** (帮助 → 打开配置文件所在目录) to locate the active file. Restart the app after editing it.
+
+## Build and distribute
 
 ### GitHub Actions
 
-更新 `package.json` 和 `package-lock.json` 的版本并推送到 `main` 后，在 [Build & Release](https://github.com/WXH666-bit/dsh-desktop/actions/workflows/build.yml) 选择 **Run workflow**。默认只构建，安装包可在该次运行的 Artifacts 中下载，保留 7 天。勾选发布选项会用本次提交创建新版本标签和 [GitHub Release](https://github.com/WXH666-bit/dsh-desktop/releases)。
+Update the version in `package.json` and `package-lock.json` and push the changes to `main`. In [Build & Release](https://github.com/WXH666-bit/dsh-desktop/actions/workflows/build.yml), select **Run workflow**.
 
-也可以直接推送与版本号一致的标签（如 `v1.2.6`）触发发布。两种方式任选一种。Windows、macOS 和 Linux 均通过测试和打包后，工作流才会统一发布安装包和自动更新文件。
+By default, the workflow builds the packages and keeps them in the run’s **Artifacts** section for seven days. To publish, run the workflow on `main` with the **publish** option enabled. It creates a version tag and a [GitHub Release](https://github.com/WXH666-bit/dsh-desktop/releases) for that commit.
 
-### 本地打包
+You can also trigger publication by pushing a tag that matches the package version, such as `v1.2.6`. Use one publishing method per version. The workflow publishes the installers and update metadata together after tests and packaging succeed on Windows, macOS, and Linux.
+
+### Local builds
 
 ```bash
-npm run dist:win     # Windows：安装包(NSIS) + 便携版(portable)，输出到 release/
-npm run dist:mac     # macOS：dmg + zip（x64 + arm64；当前未签名构建不启用自动更新）
-npm run dist:linux   # Linux：AppImage + deb
-npm run dist         # 当前平台默认目标
+npm run dist:win     # Windows NSIS installer and portable executable
+npm run dist:mac     # macOS DMG and ZIP for x64 and arm64
+npm run dist:linux   # Linux AppImage and DEB
+npm run dist         # Default targets for the current platform
 ```
 
-产物在 `release/` 目录，直接分发给用户：
+Build Windows packages on Windows and macOS packages on a Mac. The output goes to `release/`.
 
-- **Windows**：`dsh-desktop-x.x.x-nsis-x64.exe`（安装版）和 `dsh-desktop-x.x.x-portable-x64.exe`（免安装便携版）
-- **macOS DMG**：`dsh-desktop-x.x.x-mac-dmg-x64.dmg`（或对应 arm64 产物）
-- **macOS ZIP**：`dsh-desktop-x.x.x-mac-x64.zip`（或对应 arm64 产物）
-- **Linux**：electron-builder 生成的 `dsh-desktop-x.x.x-linux-*.AppImage/.deb`
+| Platform | Files |
+| --- | --- |
+| Windows x64 | `dsh-desktop-x.x.x-nsis-x64.exe` (installer) and `dsh-desktop-x.x.x-portable-x64.exe` (portable) |
+| macOS DMG | `dsh-desktop-x.x.x-mac-dmg-x64.dmg` and the corresponding `arm64` build |
+| macOS ZIP | `dsh-desktop-x.x.x-mac-x64.zip` and the corresponding `arm64` build |
+| Linux x64 | `dsh-desktop-x.x.x-linux-appimage-x86_64.AppImage` and `dsh-desktop-x.x.x-linux-deb-amd64.deb` |
 
-> 打包 Windows 安装包需在 Windows 上执行；macOS 包需在 Mac 上执行（平台限制，非本项目特有）。
-> 若使用本机自动启动 DSH，用户机器需要满足对应 DSH 版本要求的 Node.js。可运行 `npm view @deepseek-ai/dsh@latest engines.node` 查询最新版要求。
-> 若目标用户无 Node 环境，可在服务器部署 DSH 并分发 `targetUrl` 指向远程地址的版本，则桌面壳本身无需 Node.js。
+The current macOS builds are unsigned and require manual updates.
 
-## 常见问题
+To start DSH locally, users need a compatible Node.js installation. Run `npm view @deepseek-ai/dsh@latest engines.node` to check the requirement for the latest DSH release. Users connecting to a remote DSH server can run the packaged desktop app without installing Node.js.
 
-**Q: 提示无法连接 / 一直等待？**
-菜单「帮助 → 打开日志目录」查看当天日志，确认 DSH 服务实际输出。DSH 默认端口 3080，但以终端输出为准；端口不一致时改 `config.json` 的 `targetUrl`。
+## FAQ
 
-**Q: DSH 已经在别的方式启动了（如服务器部署）？**
-把 `targetUrl` 改为实际地址，`autoStartServer` 设为 `false` 即可，壳只负责渲染。
+**Why does the app keep waiting or report a connection error?**
 
-**Q: 关闭窗口后服务会停吗？**
-会。由壳拉起的服务在退出时被整组停止，不留后台残留。若希望服务常驻，请自行以服务方式部署 DSH。
+Open **Help → Open log folder** (帮助 → 打开日志目录) and check today’s log for the address reported by DSH. The default port is `3080`. If DSH reports a different port, update `targetUrl` in `config.json`.
 
-**Q: 想改图标/名称？**
-替换 `assets/icon.png`（建议 ≥ 512×512 正方形），修改 `package.json` 的 `productName` 后重新打包。
+**What if DSH is already running elsewhere?**
 
-**Q: 安全性？**
-壳本身不收集任何数据、不含遥测；页面流量直连 DSH 服务。新版 DSH 使用启动 token 和签名 Cookie 进行浏览器认证，桌面壳保留这套机制。旧版可能没有认证，请勿将服务直接暴露到公网。
+Set `targetUrl` to the service URL and `autoStartServer` to `false`. The app will connect to that service.
 
-## 浏览器认证与已有服务
+**Does closing the window stop DSH?**
 
-本应用启动新版 DSH 时，会识别启动输出中与目标地址同源的认证 URL，在窗口的 Electron 会话中换取 Cookie，然后进入页面。认证地址不会用于就绪探测，也不会保存到用户设置，日志会隐藏 token。旧版无需认证的 DSH 仍可直接进入。
+If you choose **Quit app**, the app stops the local DSH service it started. If you choose **Minimize to tray**, that service keeps running until you quit the app. Services started independently keep running in either case.
 
-目标地址已有 DSH 服务时，应用会复用它。已有有效 Cookie 时直接连接；需要认证时，等待页允许输入当前 `dsh web` 输出的完整认证地址。应用不会关闭或替换外部启动的服务。普通 401、其他服务页面和异常响应不会被误判为 DSH 已就绪。
+**How do I change the icon or app name?**
 
-设置中的启动方式仅用于本应用需要启动本地 DSH 时。自动模式优先沿用已记录的方式，不可用时尝试另一种；明确选择全局或 npx 时只检查指定方式，缺失时由用户选择安装方式。设置页分别展示当前连接来源和本地运行时检测结果。
+Replace `assets/icon.png` with a square image of at least 512 × 512 pixels. Update the platform icons in `assets/icon.ico`, `assets/icon.icns`, or `assets/linux-icons/` as appropriate. Edit `productName` in `package.json` and `windowTitle` in `config.json`, then rebuild.
 
-## 回归验证
+**How does the app handle privacy and authentication?**
 
-`npm test` 检查运行时选择、固定版本、认证地址校验与服务探测等规则。`npm run test:connection` 在隐藏的 Electron 窗口和独立内存会话中验证认证 Cookie、页面导航、会话复用和旧版兼容，不使用本机 DSH 的认证数据。
+The desktop app collects no telemetry. Web traffic goes directly to the DSH service. Recent DSH versions use a startup token and a signed cookie for browser authentication. Older versions may lack authentication. Avoid exposing the service directly to the public internet.
+
+## Browser authentication and existing services
+
+When the app starts DSH, it looks for an authentication URL in the startup output. It only accepts URLs from the same origin as `targetUrl`. It exchanges the token for a cookie in the window’s Electron session before opening the workspace. The app keeps the authentication URL out of readiness checks and saved settings, and redacts tokens in logs. Older versions that require no authentication can open directly.
+
+If DSH is already running at the target URL, the app reuses it. A valid session cookie lets you connect immediately. If authentication is required, paste the full URL printed by the running `dsh web` process into **DSH authentication URL** (DSH 认证地址) on the startup screen.
+
+The app leaves externally started services running. An ordinary HTTP 401 response, a page from another service, or an unexpected response does not count as a ready DSH instance.
+
+The launch preference only applies when the app needs to start a local service. Automatic mode tries the other method if the preferred one is unavailable. Selecting global or npx explicitly limits detection to that method. If it is missing, the app asks how to install DSH. The Settings page lists the active connection and the detected local installation separately.
+
+## Regression tests
+
+- `npm test` checks runtime selection, version pinning, authentication URL validation, and service detection.
+- `npm run test:connection` uses a hidden Electron window and an isolated in-memory session to test authentication cookies, navigation, session reuse, and compatibility with older DSH versions. It leaves your local DSH credentials untouched.
