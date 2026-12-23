@@ -5,6 +5,7 @@
   <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'self'; script-src 'self'; img-src 'self'; base-uri 'none'; form-action 'none'">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>DS Harness 设置</title>
+  <link rel="stylesheet" href="surf.css">
   <link rel="stylesheet" href="settings.css">
   <script defer src="settings.js"></script>
 </head>
@@ -24,43 +25,19 @@
       <symbol id="icon-chevron" viewBox="0 0 24 24"><path d="m9 5 7 7-7 7"/></symbol>
     </defs>
   </svg>
-  <svg class="tide" viewBox="0 0 600 600" preserveAspectRatio="none" aria-hidden="true">
-    <defs>
-      <linearGradient id="frost" x1=".03" y1="1" x2=".93" y2=".05">
-        <stop stop-color="var(--sea-1)"/><stop offset=".42" stop-color="var(--sea-2)"/><stop offset=".82" stop-color="var(--sea-3)"/><stop offset="1" stop-color="var(--sea-4)"/>
-      </linearGradient>
-      <linearGradient id="rim" x1=".1" y1=".9" x2=".97" y2=".1">
-        <stop stop-color="#ebebeb" stop-opacity=".12"/><stop offset=".42" stop-color="#fafafa" stop-opacity=".87"/><stop offset=".62" stop-color="#d5d5d5" stop-opacity=".13"/><stop offset=".87" stop-color="#ffffff"/><stop offset="1" stop-color="#e5e5e5" stop-opacity=".23"/>
-      </linearGradient>
-      <linearGradient id="swell" x1=".14" y1=".06" x2=".6" y2=".99">
-        <stop stop-color="var(--sea-4)"/><stop offset=".15" stop-color="var(--sea-3)"/><stop offset=".48" stop-color="var(--sea-2)"/><stop offset="1" stop-color="var(--sea-1)" stop-opacity=".24"/>
-      </linearGradient>
-      <linearGradient id="bend" x1=".5" y1="0" x2=".66" y2=".8">
-        <stop stop-color="#fafafa" stop-opacity=".84"/><stop offset=".12" stop-color="#dedede" stop-opacity=".37"/><stop offset=".5" stop-color="#a7a7a7" stop-opacity=".12"/><stop offset="1" stop-color="#8a8a8a" stop-opacity=".05"/>
-      </linearGradient>
-    </defs>
-    <g>
-      <path d="M31 446C-14 286 237 290 359 77C395 16 418-23 511-58L682-27V634H0Z" fill="url(#frost)" opacity=".82"/>
-      <path d="M31 446C-14 286 237 290 359 77C395 16 418-23 511-58" fill="none" stroke="url(#rim)" stroke-width="1.5" opacity=".69"/>
-      <path d="M273 190C432 77 334 50 531-61C326 41 413 81 273 190Z" fill="url(#rim)" opacity=".43"/>
-      <path d="M282 185C428 60 368 38 538-52" fill="none" stroke="url(#rim)" stroke-width="13" class="light-band" opacity=".72"/>
-      <path d="M-80 364C156 292 306 300 393 117S552-31 657-100L677 188C424 342 106 276-80 447Z" fill="url(#bend)"/>
-      <path d="M-80 365C156 292 306 300 393 117S552-31 657-100" fill="none" stroke="url(#rim)" stroke-width="1.6"/>
-      <path d="M693-107C565 126 477 83 395 244S-24 301-76 590L-69 659H665Z" fill="url(#swell)" opacity=".84"/>
-      <path d="M693-107C565 126 477 83 395 244S-24 301-76 590" fill="none" stroke="url(#rim)" stroke-width="1.2"/>
-      <path d="M-88 368C39 249 114 512 284 496S564 289 706 450V730H-73Z" fill="url(#swell)" opacity=".95"/>
-      <path d="M-79 348C36 282 120 544 327 474S522 295 718 458" fill="none" stroke="url(#rim)" stroke-width="2"/>
-      <path d="M-49 325C31 338 105 577 334 477S528 299 718 458" fill="none" stroke="url(#rim)" stroke-width="26" class="soft-band" opacity=".75"/>
-      <path d="M-58 399C24 332 121 635 336 521S596 331 688 465V683H-49Z" fill="url(#bend)"/>
-      <path d="M-58 399C24 332 121 635 336 521S596 331 688 465" fill="none" stroke="url(#rim)" stroke-width="1.4"/>
-      <path d="M-8 695C239 455 455 684 613 319L680 620Z" fill="url(#frost)" opacity=".94"/>
-    </g>
-  </svg>
-
+  <img class="sea" src="assets/sea.svg" alt="" draggable="false">
   <header>
-    <img id="appIcon" src="assets/icon.png" width="44" height="44" alt="" draggable="false">
+    <span id="appIcon" aria-hidden="true">
+      <img src="assets/loading-mascot.png" alt="" draggable="false">
+      <svg viewBox="0 0 88 72">
+        <path d="M69 6Q70 14 77 15Q70 16 69 24Q68 16 61 15Q68 14 69 6Z" fill="#ffc64b" stroke="#203766" stroke-width="1.6"/>
+        <path d="M80 19Q81 23 85 24Q81 25 80 30Q79 25 75 24Q79 23 80 19Z" fill="var(--ray)"/>
+        <circle cx="9" cy="42" r="4" stroke="#203766" stroke-width="1.4" fill="#a8edff"/>
+        <circle cx="6" cy="31" r="2" fill="#51c7ee"/>
+      </svg>
+    </span>
     <button class="round" id="back" aria-label="返回设置" hidden><svg aria-hidden="true"><use href="#icon-chevron"/></svg></button>
-    <h1>DS Harness 设置</h1>
+    <h1><img src="assets/wordmark.svg" alt="DS Harness" draggable="false"><span>设置</span></h1>
     <button class="round" id="appearance" aria-label="切换深浅外观">
       <svg class="sun" aria-hidden="true"><use href="#icon-sun"/></svg>
       <svg class="moon" aria-hidden="true"><use href="#icon-moon"/></svg>
@@ -100,9 +77,14 @@
           <div class="runtime-status" role="status">
             <p id="connectionSource" hidden></p>
             <p id="dshStatus">正在检测本地 DSH…</p>
+            <p id="dshUpdateStatus" hidden></p>
           </div>
-          <button class="action" id="btnUpdate" hidden>更新 DSH</button>
+          <button class="action" id="btnUpdate" aria-describedby="modeLabel dshUpdateStatus" hidden>检查更新</button>
           <button class="action" id="retryDetection" hidden>重新检测</button>
+        </div>
+        <div id="pendingRestart" hidden>
+          <span id="pendingVersion"></span>
+          <button class="action primary" id="restartDsh">立即重启</button>
         </div>
         <p class="note" id="restartNotice" role="status" hidden>重启应用后生效，当前连接保持不变。</p>
         <pre class="update-log" id="updateLog" role="log" aria-label="DSH 更新日志" hidden></pre>
@@ -112,7 +94,7 @@
         <div class="app-update">
           <div class="row">
             <h2 class="label"><svg aria-hidden="true"><use href="#icon-refresh"/></svg>应用更新<span id="appVersion"></span></h2>
-            <button class="action" id="btnCheckUpdate" disabled>检查更新</button>
+            <button class="action" id="btnCheckUpdate" aria-describedby="appVersion appUpdateCapability" disabled>检查更新</button>
             <button class="action primary" id="btnInstallUpdate" hidden>重启并安装</button>
           </div>
           <div id="updateProgressWrap" hidden>
@@ -158,8 +140,8 @@
     <h2 id="confirmTitle"></h2>
     <p id="confirmMessage" class="note"></p>
     <div class="actions">
-      <button class="action" id="cancelUpdate" autofocus>取消</button>
-      <button class="action primary" id="acceptUpdate">确认更新</button>
+      <button class="action" id="cancelUpdate" autofocus>稍后</button>
+      <button class="action primary" id="acceptUpdate">立即重启</button>
     </div>
   </dialog>
 </body>

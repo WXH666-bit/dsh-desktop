@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 363 54" role="img" aria-label="DS Harness">
+  <style>:root { color-scheme: light dark; color: light-dark(#1b2c58, #fffaf1); }</style>
+  <g fill="none" stroke="currentColor" stroke-width="9.6" stroke-linejoin="round" stroke-linecap="round">
+    <path d="M7 7H18C31.5 7 38 15.5 38 26.5S31 46 18 46H7Z"/>
+    <path d="M75 10C68 5 52 4 51 15C50 29 78 21 77 36C76 47 61 50 49 42"/>
+    <path d="M107 7V46M136 7V46M107 26H136"/>
+    <g stroke-width="8.8">
+      <path d="M178 18V46M178 32C178 13 151 12 151 32S178 51 178 32Z"/>
+      <path d="M194 18V46M194 31Q197 17 209 17"/>
+      <path d="M223 18V46M223 30C225 14 248 12 248 29V46"/>
+      <path stroke-width="8.35" d="M263 30H289C289 12 263 12 263 32C263 48 278 50 287 43"/>
+      <path stroke-width="8.3" d="M322 20C315 15 302 16 302 24C302 33 323 29 323 39C323 48 309 49 301 44M355 20C348 15 335 16 335 24C335 33 356 29 356 39C356 48 342 49 334 44"/>
+    </g>
+  </g>
+</svg>

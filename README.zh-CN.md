@@ -49,9 +49,17 @@ npm start       # 启动桌面壳
 
 启动时先探测目标、代理和可复用运行时。自动模式优先沿用已记录的偏好。没有偏好时，优先使用已验证的固定 npx 版本，其次使用全局 dsh。
 
-首次安装或点击“更新 DSH”时，桌面端通过 `npm view @deepseek-ai/dsh@latest version engines --json --prefer-online` 查询目标版本，并用 `npm version --json` 获取 npm 实际使用的 Node.js 版本。版本不兼容时会显示当前版本和所需范围，保留已有 DSH。兼容时按当前方式安装对应的精确版本，重启应用后生效。npx 模式还会用 `--offline` 验证版本，再写入 userData 清单。正常启动仍使用固定版本离线运行。
+在设置的“DSH 启动方式”下点击“检查更新”，只查询可用版本。发现兼容的新版后，点击“更新 DSH”才会按所示方式安装该版本。更新完成后可选择立即重启 DS Harness 或稍后再重启。
+
+首次安装和检查更新时，桌面端通过 `npm view @deepseek-ai/dsh@latest version engines --json --prefer-online` 查询目标版本，必要时用 `npm version --json` 获取 npm 实际使用的 Node.js 版本。版本不兼容时会显示当前版本和所需范围，保留已有 DSH。npx 模式还会用 `--offline` 验证版本，再写入 userData 清单。正常启动仍使用固定版本离线运行。
 
 > 全局安装会执行 `npm install -g @deepseek-ai/dsh@<version>`，可能需要权限并影响系统其他调用。缓存选项不安装全局命令。若 DSH 在就绪前退出，等待页会显示退出码、stderr 尾部和文件路径（包括 `~/.dsh` 配置错误）。
+
+**桌面应用更新**
+
+支持自动更新的安装版会在启动后检查新版，也可以在“应用更新”中手动检查。点击“下载更新”后才会下载，下载完成后可选择“重启并安装”或“稍后”。选择“稍后”后，正常退出应用不会自动安装。
+
+**网络设置**
 
 在设置页点击“更新代理”或“npm 镜像”即可编辑地址，留空并保存可恢复默认值。npm 镜像默认为 `https://registry.npmmirror.com`，只影响无代理直连时的 DSH 下载。检测到或继承代理时保留代理，不由应用覆盖 registry。代理探测失败且无法确认直连时沿用环境/默认网络，不会擅自注入镜像。
 

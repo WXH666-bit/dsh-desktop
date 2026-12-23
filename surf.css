@@ -1,0 +1,63 @@
+html { color-scheme: light dark; }
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+body {
+  --paper: light-dark(#fffcf4, #141e3b);
+  --ink: light-dark(#1b2c58, #fffaf1);
+  --sub: light-dark(#526683, #bdcbe3);
+  --ray: light-dark(#ffb82f, #ffd264);
+  --aqua: light-dark(#04adac, #4ce2cd);
+  --accent: light-dark(#006e71, #81ebdb);
+  --wash: light-dark(#e6f7f3, #223e59);
+  --line: light-dark(#d1e7e4, #34516f);
+  --panel: light-dark(#ffffffef, #1c2b4df5);
+  --warning: light-dark(#b23625, #ffad9e);
+  --shadow: 0 4px 0 light-dark(#22426e0a, #07133344);
+  color: var(--ink);
+  margin: 0;
+  font: 400 14px/1.5 "Segoe UI", system-ui, "PingFang SC", "Microsoft YaHei UI", "Microsoft YaHei", sans-serif;
+  user-select: none;
+}
+h1, h2, p, pre, ol, fieldset { margin: 0; padding: 0; }
+button, input, fieldset { border: none; background: none; padding: 0; color: inherit; font: inherit; min-width: 0; }
+button, summary { cursor: pointer; }
+button:disabled, fieldset:disabled { opacity: .55; cursor: wait; }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
+svg { display: block; pointer-events: none; }
+.sea {
+  position: absolute;
+  inset: auto auto -1% -1.75%;
+  width: 103.5%;
+  height: 36%;
+  z-index: -1;
+  pointer-events: none;
+}
+.panel, .notice, details[open], dialog {
+  border-radius: 20px;
+  border: 1px solid var(--line);
+  background: var(--panel);
+  box-shadow: var(--shadow);
+  color: var(--ink);
+  overflow-wrap: anywhere;
+}
+.action, .notice button {
+  background: var(--wash);
+  color: var(--accent);
+  font-weight: 600;
+  padding: 8px 16px;
+  border-radius: 24px;
+  transition: transform .16s;
+}
+button.primary { color: var(--paper); background: var(--ink); }
+.action:enabled:hover, .notice button:enabled:hover { background: var(--accent); color: var(--paper); }
+button:enabled:active { transform: scale(.97); }
+input:not([type=checkbox]) {
+  width: 100%;
+  background: var(--wash);
+  border-radius: 12px;
+  padding: 11px 14px;
+}
+input::placeholder { color: var(--sub); }
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { animation: none !important; transition: none !important; }
+}

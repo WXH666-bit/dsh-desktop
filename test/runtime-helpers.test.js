@@ -164,6 +164,23 @@ test('first install and update resolve the latest tag and install the exact chec
   }
 });
 
+test('update checks never prepare a reinstall or downgrade, including prereleases', async () => {
+  for (const target of ['global', 'npx']) {
+    const lookup = async ([cmd]) => {
+      assert.equal(cmd, 'view');
+      return { version: '0.3.0-rc.2', engines: { node: '>=28' } };
+    };
+    for (const current of ['0.3.0-rc.2', '0.3.0-rc.10', '0.3.0']) {
+      assert.deepEqual(await resolveDshInstallPlan(target, lookup, current),
+        { version: '0.3.0-rc.2', available: false });
+    }
+    await assert.rejects(resolveDshInstallPlan(target, lookup, ''), /已安装/);
+    const update = await resolveDshInstallPlan(target, async () => '0.3.0-rc.10', '0.3.0-rc.2');
+    assert.equal(update.available, true);
+    assert.ok(update.args.includes('@deepseek-ai/dsh@0.3.0-rc.10'));
+  }
+});
+
 test('incompatible npm Node versions stop both update paths before installation', async () => {
   const release = { version: '0.3.0-rc.2', engines: { node: '^24.22.3 || >=26.13.1' } };
   for (const node of ['24.16.0', '24.22.2', '25.9.0', '26.13.0']) {

@@ -29,11 +29,6 @@
   appearance();
   systemTheme.addEventListener('change', () => appearance());
   $('appearance').onclick = () => appearance(dark ? 'light' : 'dark');
-  if (!matchMedia('(prefers-reduced-motion: reduce)').matches) {
-    document.addEventListener('pointermove', (event) => {
-      document.body.style.setProperty('--spot', Math.round(100 * event.clientX / innerWidth) + '%');
-    });
-  }
   $('closeWindow').onclick = () => window.close();
   document.addEventListener('keydown', (event) => {
     if (event.key === 'Escape' && !dialog.open) {
@@ -80,6 +75,7 @@
     initialMode = settings.serverMode;
     connectionSource = result.connectionSource;
     connectionVersion = result.connectionVersion;
+    if (result.pendingDshRestart) showPendingRestart(result.pendingDshRestart);
     const source = sources[connectionSource];
     note($('connectionSource'), source && ('已连接 ' + source + (connectionVersion ? '  ' + connectionVersion : '')));
     for (const el of [$('loginItem'), $('closeAction'), mode]) {
@@ -87,7 +83,7 @@
       el.disabled = false;
     }
     renderNetwork();
-    $('editProxy').disabled = $('editRegistry').disabled = false;
+    syncUpdateButtons();
     await detectDsh();
   }
 
@@ -99,6 +95,7 @@
     note($('settingsError'));
     if (el === mode) {
       detectGeneration++;
+      resetDshCheck();
       updateButton.hidden = $('retryDetection').hidden = true;
     }
     try {
@@ -128,8 +125,25 @@
   // 本地检测可能在用户切换启动方式之后才返回。已连接的版本不能用本地安装版本替代。
   let detectGeneration = 0;
   let updateTarget;
+  let pendingRestart;
+  let dshOffer;
+  let dshBusy = false;
+  let detecting = false;
+  const dshNotice = $('dshUpdateStatus');
+  const restart = $('restartDsh');
+
+  function resetDshCheck() {
+    dshOffer = null;
+    updateButton.textContent = '检查更新';
+    updateButton.classList.remove('primary');
+    note(dshNotice);
+  }
+
   async function detectDsh() {
     const generation = ++detectGeneration;
+    detecting = true;
+    syncUpdateButtons();
+    resetDshCheck();
     const status = $('dshStatus');
     status.classList.remove('available');
     note(status, '正在检测本地 DSH…');
@@ -150,55 +164,107 @@
         note(status, (missing[target] || '未找到本地 DSH') + '，启动时可选择安装。');
       } else {
         const same = source === connectionSource && version === connectionVersion;
+        const pending = pendingRestart?.target === source && pendingRestart.version === version;
         const label = sources[source] + (version ? '  ' + version : '');
-        note(status, same ? '' : (connectionSource ? '本地可用 ' : '已安装 ') + label);
+        note(status, same || pending ? '' : (connectionSource ? '本地可用 ' : '已安装 ') + label);
         status.classList.toggle('available', !connectionSource);
         if (canUpdate && (source === 'global' || source === 'npx')
             && (settings.serverMode === 'auto' || settings.serverMode === source)) {
           updateTarget = source;
-          updateButton.hidden = false;
+          updateButton.hidden = pending;
         }
       }
     } catch (error) {
       if (generation !== detectGeneration) return;
       note(status, '检测失败，' + error.message, true);
       $('retryDetection').hidden = false;
+    } finally {
+      if (generation === detectGeneration) {
+        detecting = false;
+        syncUpdateButtons();
+      }
     }
   }
   $('retryDetection').onclick = detectDsh;
 
-  updateButton.onclick = () => {
-    const global = updateTarget === 'global';
-    $('confirmTitle').textContent = global ? '更新全局 DSH？' : '更新 npx 缓存？';
-    $('confirmMessage').textContent = global
-      ? '将通过 npm 更新全局 dsh，其他使用它的程序也会受到影响。重启应用后生效。'
-      : '将下载并验证新版 DSH，随后切换 npx 缓存版本。重启应用后生效。';
+  function askToRestart(title, message, label, accept) {
+    $('confirmTitle').textContent = title;
+    $('confirmMessage').textContent = message;
+    $('acceptUpdate').textContent = label;
+    $('acceptUpdate').onclick = () => {
+      dialog.close();
+      void accept();
+    };
     dialog.showModal();
-  };
+  }
   $('cancelUpdate').onclick = () => dialog.close();
-  $('acceptUpdate').onclick = async () => {
-    dialog.close();
-    mode.disabled = updateButton.disabled = true;
-    updateButton.textContent = '更新中…';
-    log.hidden = false;
-    log.textContent = '正在检查 DSH 与 Node.js 的兼容性…\n';
-    log.scrollIntoView({ block: 'nearest' });
+
+  function showPendingRestart(result) {
+    pendingRestart = result;
+    $('pendingVersion').textContent = sources[result.target] + ' ' + result.version + ' 已更新，等待重启';
+    $('pendingRestart').hidden = false;
+    if (updateTarget === result.target) updateButton.hidden = true;
+  }
+
+  async function restartDsh() {
+    restart.disabled = true;
     try {
-      const result = await bridge.startDshUpdate(updateTarget);
-      if (!result?.started) throw new Error(result?.message || '操作被拒绝');
+      const result = await bridge.restartAfterDshUpdate();
+      if (!result?.ok) throw new Error(result?.message || '重启失败');
     } catch (error) {
-      if (updateButton.disabled) {
-        log.textContent = '未开始更新。\n' + error.message;
-        finishDshUpdate();
+      note(dshNotice, error.message, true);
+      restart.disabled = false;
+    }
+  }
+  restart.onclick = restartDsh;
+
+  function setDshBusy(busy) {
+    dshBusy = busy;
+    mode.disabled = busy;
+    syncUpdateButtons();
+  }
+
+  // 首次点击仅查询。只有主进程确认有兼容的新版本后，按钮才变为更新操作。
+  updateButton.onclick = async () => {
+    const offer = dshOffer;
+    setDshBusy(true);
+    resetDshCheck();
+    log.hidden = true;
+    updateButton.textContent = offer ? '更新中…' : '检查中…';
+    try {
+      if (!offer) {
+        const result = await bridge.checkDshUpdate(updateTarget);
+        if (!result?.ok) throw new Error(result?.message || '检查 DSH 更新失败');
+        if (result.available) {
+          dshOffer = result;
+          updateButton.textContent = '更新 DSH';
+          updateButton.classList.add('primary');
+          const scope = result.target === 'global' ? '全局更新也会影响其他使用它的程序。' : '仅更新 npx 缓存。';
+          note(dshNotice, '可更新至 ' + result.version + '。' + scope);
+        } else {
+          updateButton.textContent = '重新检查';
+          note(dshNotice, result.current === result.version ? '已是最新版本' : '当前版本高于更新源版本 ' + result.version);
+        }
+        setDshBusy(false);
+        return;
       }
+
+      log.hidden = false;
+      log.textContent = '正在更新 ' + sources[offer.target] + ' 至 ' + offer.version + '…\n';
+      log.scrollIntoView({ block: 'nearest' });
+      const result = await bridge.startDshUpdate(offer.target, offer.version);
+      if (!result?.started && dshBusy) throw new Error(result?.message || '未开始更新');
+      // 安装进程通过 onUpdateDone 通知完成。
+    } catch (error) {
+      setDshBusy(false);
+      log.hidden = true;
+      resetDshCheck();
+      note(dshNotice, error.message, true);
+      $('retryDetection').hidden = false;
+      updateButton.hidden = true;
     }
   };
 
-  function finishDshUpdate() {
-    mode.disabled = updateButton.disabled = false;
-    updateButton.textContent = '更新 DSH';
-    void detectDsh();
-  }
   function appendLog(chunk) {
     const atEnd = log.scrollHeight - log.scrollTop - log.clientHeight < 8;
     log.append(chunk);
@@ -206,8 +272,22 @@
   }
   bridge.onUpdateLog(appendLog);
   bridge.onUpdateDone((result) => {
-    appendLog(result.ok ? '\n✓ ' + (result.msg || '更新完成') : '\n✗ 更新失败，' + result.msg);
-    finishDshUpdate();
+    setDshBusy(false);
+    resetDshCheck();
+    if (!result.ok) {
+      log.hidden = false;
+      appendLog('\n更新失败，' + result.msg);
+      return;
+    }
+    log.hidden = true;
+    showPendingRestart(result);
+    $('retryDetection').hidden = true;
+    note($('dshStatus'));
+    const external = connectionSource === 'existing' || connectionSource === 'custom';
+    const message = external
+      ? '现在重启 DS Harness 吗？当前连接的外部服务需要单独重启。'
+      : '现在重启 DS Harness 吗？重启会断开当前连接，请先保存工作。';
+    askToRestart('DSH ' + result.version + ' 已更新', message, '立即重启', restartDsh);
   });
 
   // 桌面应用更新。先订阅，再让主进程重放当前进度。
@@ -222,33 +302,55 @@
     return Math.round(bytes / 1024) + ' KB';
   }
 
+  // 两类更新共用网络配置及主进程互斥锁，检查、下载和安装期间不交叉启动。
+  function syncUpdateButtons() {
+    const appBusy = ['checking', 'downloading', 'installing'].includes(appStatus.state);
+    const busy = dshBusy || appBusy;
+    check.disabled = busy || detecting || !appInfo?.updateSupported;
+    install.disabled = busy || detecting || !!appStatus.restartRequired;
+    restart.disabled = updateButton.disabled = busy || detecting;
+    $('editProxy').disabled = $('editRegistry').disabled = !settings || busy;
+    $('retryDetection').disabled = busy;
+  }
+
   function renderAppUpdate(status) {
+    const wasDownloading = appStatus.state === 'downloading';
     appStatus = status;
     if (!appInfo) return;
     const { state, version, percent, transferred, total } = status;
     const supported = appInfo.updateSupported;
-    const downloading = supported && state === 'downloading';
-    const ready = supported && (state === 'downloaded' || status.retryableInstall || status.restartRequired);
-    const current = appInfo.version ? 'v' + appInfo.version : '';
+    const downloading = state === 'downloading';
+    const ready = state === 'downloaded' || state === 'installing' || status.retryableInstall || status.restartRequired;
+    const available = state === 'available';
     const labels = { checking: '检查中…', available: '下载更新', downloading: '下载中…' };
-    appNotice.parentElement.classList.toggle('unsupported', !supported);
     check.textContent = labels[state] || '检查更新';
+    check.classList.toggle('primary', available);
     check.hidden = !supported || !!ready;
-    check.disabled = check.hidden || state === 'checking' || downloading;
-    install.hidden = !ready;
-    install.disabled = !ready || !!status.restartRequired;
-    $('appVersion').textContent = current;
+    install.hidden = !supported || !ready;
+    install.textContent = state === 'installing' ? '安装中…' : '重启并安装';
+    $('appVersion').textContent = appInfo.version ? 'v' + appInfo.version : '';
     $('updateProgressWrap').hidden = !downloading;
+    syncUpdateButtons();
+    appNotice.classList.toggle('available', available || state === 'downloaded');
     if (!supported) {
       note(appNotice, appInfo.updateReason || '当前版本不支持自动更新');
       return;
     }
-    note(appNotice, status.message, state === 'error');
-    if (state === 'available' || state === 'downloaded') {
-      $('appVersion').textContent = 'v' + version + (state === 'available' ? ' 可用' : ' 已就绪');
+    if (available) {
+      note(appNotice, '可更新至 v' + version);
+    } else if (state === 'downloaded') {
+      note(appNotice, 'v' + version + ' 已下载，等待安装');
+      // 重开设置时只恢复按钮，不重复打扰选择了“稍后”的用户。
+      if (wasDownloading) {
+        askToRestart('DS Harness v' + version + ' 已下载', '现在重启并安装新版吗？请先保存工作。',
+          '重启并安装', () => runAppUpdate('installAppUpdate'));
+      }
     } else if (state === 'not-available') {
-      $('appVersion').textContent = current + ' · 已是最新';
-    } else if (downloading) {
+      note(appNotice, '已是最新版本');
+    } else {
+      note(appNotice, status.message, state === 'error');
+    }
+    if (downloading) {
       const bar = $('updateProgressBar');
       if (Number.isFinite(percent)) bar.value = percent;
       else bar.removeAttribute('value');
@@ -272,10 +374,11 @@
 
   async function runAppUpdate(action) {
     const installing = action === 'installAppUpdate';
-    if (installing) install.disabled = true;
-    else renderAppUpdate({ state: action === 'downloadAppUpdate' ? 'downloading' : 'checking' });
+    const version = appStatus.version;
+    const state = installing ? 'installing' : action === 'downloadAppUpdate' ? 'downloading' : 'checking';
+    renderAppUpdate({ state, version });
     try {
-      const result = await bridge[action]();
+      const result = await bridge[action](version);
       if (!result?.ok) {
         if (result?.updateSupported === false) appInfo = { ...appInfo, ...result };
         renderAppUpdate({ ...result, state: 'error', message: result?.message || '应用更新失败' });
@@ -306,7 +409,7 @@
     editor.form.hidden = true;
     $('overview').hidden = $('appIcon').hidden = false;
     $('back').hidden = true;
-    document.querySelector('h1').textContent = document.title;
+    document.querySelector('h1 span').textContent = '设置';
     editor.button.focus();
     editor = null;
   }
@@ -320,7 +423,7 @@
       editor = { form, button };
       $('overview').hidden = $('appIcon').hidden = true;
       $('back').hidden = form.hidden = false;
-      document.querySelector('h1').textContent = '网络设置';
+      document.querySelector('h1 span').textContent = '网络设置';
       input.value = settings[key];
       note(status);
       detectProxy.disabled = false;
@@ -340,6 +443,7 @@
         if (result?.ok || result?.saved) {
           // 主进程会把空镜像地址还原为默认值。
           settings[key] = (await readSettings()).settings[key];
+          resetDshCheck();
           renderNetwork();
         }
         if (!result?.ok) throw new Error(result?.message || '网络设置保存失败');

@@ -65,13 +65,17 @@ Automatic mode tries your saved preference first. If you have no preference, it 
 
 **Installing and updating DSH**
 
-On first install or when you select **Update DSH** (更新 DSH), the app runs `npm view @deepseek-ai/dsh@latest version engines --json --prefer-online` to get the target version and its requirements. It uses `npm version --json` to check which Node.js version npm actually runs.
+In **Settings** (设置), select **Check for updates** (检查更新) under **DSH launch method**. This checks the latest version without changing your installation. If a compatible newer version is available, select **Update DSH** (更新 DSH) to install that exact version. You can restart DS Harness now or later.
 
-If the versions are incompatible, the app shows the current Node.js version and the required range, leaving your existing DSH installation intact. Otherwise it installs the exact DSH version using the selected method. Restart the app to use an updated version.
+For first installs and updates, the app reads the release metadata with `npm view @deepseek-ai/dsh@latest version engines --json --prefer-online`. It checks the Node.js version used by npm with `npm version --json` when required. If the versions are incompatible, the app shows the current Node.js version and the required range.
 
 In npx mode, the app verifies the downloaded version with `--offline` before recording it in the manifest under `userData`. Subsequent launches use that pinned version offline.
 
 If DSH exits before it is ready, the startup screen shows the exit code, the end of the standard error output, and any file paths reported by DSH, including configuration errors under `~/.dsh`.
+
+**Desktop app updates**
+
+Supported builds check for updates after launch. You can also check under **App updates** (应用更新). Select **Download update** (下载更新) to start downloading, then **Restart and install** (重启并安装) to apply it. If you choose **Later** (稍后), closing the app will not install the update.
 
 **Network settings**
 

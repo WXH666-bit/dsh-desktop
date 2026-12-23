@@ -1,0 +1,61 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 245" preserveAspectRatio="none">
+  <style>
+    :root {
+      color-scheme: light dark;
+      --foam: light-dark(#ffffff, #548aa7);
+      --tide1: light-dark(#def7ef, #1b334f);
+      --tide2: light-dark(#adeddc, #214965);
+      --tide3: light-dark(#77dfd9, #1a637c);
+      --tide4: light-dark(#44cacf, #157b97);
+      --halftone: light-dark(#ace5da, #24425f);
+    }
+    @media (prefers-reduced-motion: no-preference) {
+      .hs-surf { animation: tide 6s ease-in-out infinite alternate; }
+      .hs-deep { animation: tide 7.6s -2s ease-in-out alternate-reverse infinite; }
+    }
+    @keyframes tide { from { transform: translate(-1%, -1%); } to { transform: translate(1.45%, 2%); } }
+  </style>
+  <defs>
+    <pattern id="hs-ink-dots" width="11" height="11" patternUnits="userSpaceOnUse" patternTransform="rotate(22)">
+      <circle cx="2" cy="2" r="1.55" fill="var(--halftone)"/>
+    </pattern>
+    <path id="hs-backwave" d="M-35 10Q18 14 79 73C133 125 177 119 236 148C347 203 420 231 529 231C735 233 729 164 867 152C979 142 989 40 1162 28V278H-35Z"/>
+    <path id="hs-nearwave" d="M-42 49Q9 58 59 108C134 179 156 120 288 197Q368 243 502 250Q613 253 738 221C847 193 878 247 998 170C1057 132 1097 140 1161 104V270H-42Z"/>
+    <path id="hs-fish" d="M0 0C7-9 21-12 34-1Q19 11 0 2Q-7 8-11 7Q-10 0-12-7Q-5-6 0 0Z"/>
+    <path id="hs-twinkle" d="M0-15Q1-2 12 0Q1 2 0 15Q-1 2-12 0Q-1-2 0-15Z"/>
+  </defs>
+  <g class="hs-deep">
+    <use href="#hs-backwave" fill="var(--tide1)"/>
+    <use href="#hs-backwave" fill="url(#hs-ink-dots)"/>
+    <g fill="var(--tide1)">
+      <path d="M994 83C989 68 1016 50 1025 52C1036 55 1030 63 1024 66Q1007 71 994 83Z"/>
+      <ellipse cx="1000" cy="44" rx="4.3" ry="5.6" transform="rotate(43 1000 44)"/>
+      <path d="M108 83C105 63 82 38 74 51C66 64 95 66 108 83Z"/>
+      <circle cx="114" cy="59" r="4"/>
+    </g>
+  </g>
+  <g class="hs-surf">
+    <path d="M-24 56Q2 49 27 74C44 68 57 79 61 93C93 87 98 119 98 119C119 113 133 134 139 139C172 139 193 158 208 180L-10 226Z" fill="var(--foam)"/>
+    <path d="M810 228Q912 194 962 145Q975 131 993 133C994 120 1009 112 1021 116C1029 96 1044 86 1062 91C1061 77 1083 50 1113 61Q1138 29 1160 37V250H800Z" fill="var(--foam)"/>
+    <path d="M-34 69C76 77 60 171 244 170C332 169 367 246 543 246C721 246 756 173 904 173C1027 173 1039 49 1172 67V274H-34Z" fill="var(--tide2)"/>
+    <use href="#hs-nearwave" fill="var(--tide3)"/>
+    <path d="M-50 121C66 109 78 202 230 207Q310 210 397 266H-59ZM716 271C838 189 876 265 1047 193Q1094 169 1177 171V270Z" fill="var(--tide4)"/>
+    <path d="M-24 124C39 126 81 169 124 181M139 186L151 189M1073 159Q1029 170 995 192M979 201L969 206" fill="none" stroke="var(--foam)" stroke-width="3.6" stroke-linecap="round"/>
+    <g fill="var(--foam)">
+      <use href="#hs-fish" transform="translate(73 196) rotate(14) scale(.89)"/>
+      <use href="#hs-fish" transform="translate(119 221) rotate(6) scale(.62)"/>
+      <use href="#hs-fish" transform="translate(54 221) rotate(7) scale(.5)"/>
+      <use href="#hs-twinkle" transform="translate(209 180) scale(.78)"/>
+      <use href="#hs-twinkle" transform="translate(194 196) scale(.44)"/>
+      <use href="#hs-twinkle" transform="translate(1032 144) scale(1)"/>
+      <use href="#hs-twinkle" transform="translate(1016 159) scale(.5)"/>
+      <circle cx="42" cy="127" r="3.1"/><circle cx="53" cy="135" r="1.9"/>
+      <circle cx="875" cy="225" r="3.4"/><circle cx="866" cy="218" r="2.1"/>
+      <circle cx="1096" cy="115" r="5"/><circle cx="1081" cy="136" r="3.1"/>
+    </g>
+    <g fill="none" stroke="var(--foam)" stroke-width="2.3">
+      <circle cx="1076" cy="209" r="12"/>
+      <circle cx="1045" cy="224" r="5.2"/>
+    </g>
+  </g>
+</svg>

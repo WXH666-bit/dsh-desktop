@@ -3,6 +3,7 @@
   const $ = id => document.getElementById(id);
   const boot = $('dshBoot');
   const whale = $('whale');
+  const itinerary = $('itinerary');
   const steps = Array.from($('steps').children);
   let greeting;
   whale.addEventListener('click', () => {
@@ -12,10 +13,13 @@
   });
 
   function showSteps(local, active, label) {
-    steps[1].hidden = !local;
-    const labels = [local ? '检查运行环境' : '检测已有服务', '启动本地服务', '连接工作台'];
+    // 探测时尚不知道是否需要本地服务，确认直连后再省略中间一步。
+    steps[1].hidden = !local && active >= 2;
+    itinerary.classList.toggle('direct', steps[1].hidden);
+    itinerary.style.setProperty('--progress', Math.min(2, active) * 50 + '%');
+    const labels = ['检测服务', '启动本地服务', '连接工作台'];
     steps.forEach((step, index) => {
-      step.className = index < active ? 'done' : index === active ? 'active' : '';
+      step.className = index < active ? 'hs-arrived' : index === active ? 'hs-now' : '';
       if (index === active) step.setAttribute('aria-current', 'step');
       else step.removeAttribute('aria-current');
       step.lastElementChild.textContent = index === active ? label : labels[index];
@@ -62,7 +66,7 @@
 
     boot.dataset.mood = ready ? 'ready' : failed ? 'puzzled' : 'waiting';
     $('notice').hidden = !notice;
-    $('steps').hidden = notice;
+    itinerary.hidden = notice;
     $('choices').hidden = !choose;
     $('actions').hidden = !(failed || auth);
     authForm.hidden = !auth;
@@ -81,9 +85,9 @@
       // 创建进程后仍要等待服务响应，只有进入认证或连接成功才完成这一步。
       showSteps(local, 1, '启动本地服务');
     } else if (phase === 'prepare-npx' || phase === 'install-global') {
-      showSteps(local, 0, text);
+      showSteps(local, 0, phase === 'prepare-npx' ? '准备 npx 缓存' : '安装全局 DSH');
     } else {
-      showSteps(local, 0, local ? '检查运行环境' : '检测已有服务');
+      showSteps(local, 0, local ? '检查运行环境' : '检测服务');
     }
 
     // 准备失败后主进程会立即再次请求选择。保留失败原因供用户查看。

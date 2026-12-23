@@ -168,7 +168,7 @@ function getUpdateCapability() {
 
 // ---------------- 应用更新（electron-updater + GitHub Releases） ----------------
 autoUpdater.autoDownload = false; // 由用户在设置页确认后再下载
-autoUpdater.autoInstallOnAppQuit = true;
+autoUpdater.autoInstallOnAppQuit = false; // “稍后”也适用于普通退出和 DSH 重启
 
 // ---------------- 代理检测与应用 ----------------
 const PROXY_CANDIDATES = [
@@ -349,6 +349,8 @@ let dshUpdating = false; // 防止 DSH 更新并发启动多个 npm/npx 进程
 let dshUpdateProc = null; // DSH 更新当前子进程；退出/应用更新会检查并终止它
 let dshUpdateCompletion = null;
 let dshUpdateReservation = null; // 等待代理/探测期间也占住应用更新互斥锁
+let checkedDshUpdate = null;
+let pendingDshRestart = null;
 // Runtime probes can run in parallel (for example auto mode checks npx and
 // global dsh together).  They must never borrow dshUpdateProc, whose identity
 // belongs to the active settings update.  Keep every helper until its close
@@ -642,6 +644,7 @@ async function checkAppUpdateOperation() {
   if (!capability.updateSupported) return { ok: false, ...capability, message: capability.updateReason };
   const lock = getUpdateOperationLock('app-check');
   if (!lock.ok) return { ok: false, ...capability, ...lock };
+  if (appUpdateDownloaded) return { ok: false, retryableInstall: true, message: '新版已下载，请重启并安装。' };
 
   updating = true;
   try {
@@ -1807,7 +1810,7 @@ function createWindow() {
     minWidth: config.minWidth,
     minHeight: config.minHeight,
     title: config.windowTitle,
-    backgroundColor: nativeTheme.shouldUseDarkColors ? '#1d1e20' : '#eeeff1',
+    backgroundColor: nativeTheme.shouldUseDarkColors ? '#141e3b' : '#fffcf4',
     icon: getIconPath(),
     show: false,
     autoHideMenuBar: process.platform !== 'darwin',
@@ -2497,8 +2500,8 @@ function openSettingsWindow() {
   settingsWindow = null;
   const { width, height } = screen.getPrimaryDisplay().workAreaSize;
   const win = new BrowserWindow({
-    width: Math.min(540, width),
-    height: Math.min(584, height),
+    width: Math.min(552, width),
+    height: Math.min(660, height),
     show: false,
     frame: false,
     transparent: true,
@@ -2528,7 +2531,10 @@ function openSettingsWindow() {
   });
   win.on('closed', () => {
     if (updateWin === win) updateWin = null;
-    if (settingsWindow === win) settingsWindow = null;
+    if (settingsWindow === win) {
+      checkedDshUpdate = null;
+      settingsWindow = null;
+    }
   });
 }
 
@@ -2681,10 +2687,19 @@ function updateGlobalDsh(plan, onData, onDone, reservation = null) {
     proc.once('error', (e) => {
       if (!timedOut) complete(false, e && e.message ? e.message : String(e));
     });
-    proc.once('close', (code) => {
-      if (timedOut) return;
-      if (code === 0) complete(true, `全局 DSH 已更新至 ${plan.version}，请重启应用后生效`);
-      else complete(false, `退出码 ${code}`);
+    proc.once('close', async (code) => {
+      if (timedOut || dshUpdateCompletion !== complete) return;
+      if (code !== 0) return complete(false, `退出码 ${code}`);
+      clearTimeout(timer);
+      try {
+        const actual = await detectGlobalDsh();
+        if (!actual.found || actual.version !== plan.version) {
+          return complete(false, `npm 安装完成，但当前全局 dsh ${actual.version || '不可用'}，未验证到目标版本 ${plan.version}。`);
+        }
+        complete(true, `全局 DSH 已更新至 ${plan.version}`);
+      } catch (error) {
+        complete(false, maskSensitiveText(error.message));
+      }
     });
     timer = setTimeout(() => {
       if (timedOut) return;
@@ -2958,6 +2973,7 @@ ipcMain.handle('settings:get', (e) => {
     ok: true,
     settings: { ...userSettings },
     runtimePreference,
+    pendingDshRestart,
     connectionSource: connected ? currentConnectionSource : '',
     connectionVersion: connected && launch?.kind === currentConnectionSource ? launch.version || '' : '',
     loginItemActual: getLoginItemStatus(),
@@ -3046,140 +3062,97 @@ ipcMain.handle('dsh:detect', async (e) => {
   requireAuthorizedFrame(e, 'settings');
   return detectDshRuntime();
 });
-ipcMain.handle('dsh:update:start', async (e, confirmedTarget) => {
-  requireAuthorizedFrame(e, 'settings');
+// 检查只读取版本和引擎要求。安装命令保留在主进程，确认后只执行本次检查的精确版本。
+ipcMain.handle('dsh:update:check', (event, target) => {
+  requireAuthorizedFrame(event, 'settings');
+  return runDshUpdate(event, target, null);
+});
+ipcMain.handle('dsh:update:start', (event, target, version) => {
+  requireAuthorizedFrame(event, 'settings');
+  if (!version || typeof version !== 'string') return { started: false, message: '请先检查 DSH 更新。' };
+  return runDshUpdate(event, target, version);
+});
+
+async function runDshUpdate(event, confirmedTarget, confirmedVersion) {
+  const checking = confirmedVersion === null;
   const lock = getUpdateOperationLock('dsh');
-  if (!lock.ok) return { started: false, message: lock.message, retryable: !!lock.retryable };
-  if (app.isQuitting) {
-    return { started: false, message: '应用更新正在安装或应用正在退出' };
-  }
+  if (!lock.ok) return { ...lock, started: false };
+  if (app.isQuitting) return { ok: false, started: false, message: '应用正在退出' };
+  const reservation = acquireDshOperationReservation(checking ? 'check' : 'update');
+  if (!reservation) return { ok: false, started: false, message: 'DSH 更新进行中' };
 
-  // Reserve the existing DSH/app update mutex across proxy detection and
-  // runtime detection. Without this reservation an app update could start
-  // between those awaits and the eventual npm/npx spawn.
-  const reservation = acquireDshOperationReservation('update');
-  if (!reservation) return { started: false, message: 'DSH 更新进行中', retryable: true };
-  const runtimeGeneration = runtimeSettingsGeneration;
-  const releaseReservation = () => {
-    releaseDshOperationReservation(reservation);
-  };
-  const settingsStillCurrent = () => {
-    return runtimeSettingsGeneration === runtimeGeneration
-      && dshUpdateReservation === reservation;
-  };
+  const generation = runtimeSettingsGeneration;
+  const networkGeneration = proxyGeneration;
+  const checked = checkedDshUpdate;
+  checkedDshUpdate = null;
+  let started = false;
+  function ensureCurrent() {
+    if (app.isQuitting || dshUpdateReservation !== reservation) throw new Error('DSH 更新已取消');
+    requireAuthorizedFrame(event, 'settings');
+    if (generation !== runtimeSettingsGeneration || networkGeneration !== proxyGeneration) {
+      throw new Error('设置已变化，请重新检查 DSH 更新。');
+    }
+  }
 
   try {
-    const network = await prepareDshRuntimeNetwork();
-    if (app.isQuitting) {
-      releaseReservation();
-      return { started: false, message: '应用正在退出' };
+    if (!checking && (!checked || checked.target !== confirmedTarget || checked.plan.version !== confirmedVersion
+        || checked.generation !== generation || checked.networkGeneration !== networkGeneration)) {
+      throw new Error('请重新检查 DSH 更新并确认可用版本。');
     }
-    if (!settingsStillCurrent()) {
-      releaseReservation();
-      return { started: false, message: 'DSH 更新已取消：运行时设置已变化' };
+    await prepareDshRuntimeNetwork();
+    ensureCurrent();
+    const detected = await detectDshRuntime({ allowDshUpdate: true });
+    ensureCurrent();
+    const target = selectDshUpdateTarget({
+      mode: detected.target,
+      preference: runtimePreference,
+      source: detected.source,
+      npxUsable: detected.npx.found,
+      globalUsable: detected.global.found
+    });
+    if (!target || !detected.canUpdate) throw new Error(detected.detail || '未检测到可更新的 DSH 运行时');
+    const current = detected.version;
+    if (target !== confirmedTarget || (!checking && (current !== checked.current || checked.launcher !== detected.launcher))) {
+      throw new Error('本地运行环境已变化，请重新检测 DSH。');
     }
-    log('DSH 更新网络路由:', network.route, `来源=${network.source || '默认网络'}`);
-  } catch (networkError) {
-    // The helper is intentionally defensive, but keep the IPC boundary safe
-    // if an unexpected environment value escapes it.  Unknown means inherit;
-    // it must never be converted into an npm mirror route here.
-    dshRuntimeEnv = buildProxyEnvironment('', process.env);
-    dshNetworkRoute = 'unknown';
-    dshNetworkSource = '沿用环境/默认网络';
-    log('DSH 更新网络策略失败，沿用环境/默认网络:', maskSensitiveText(networkError && networkError.message ? networkError.message : String(networkError)));
-  }
-  if (app.isQuitting) {
-    releaseReservation();
-    return { started: false, message: '应用正在退出' };
-  }
-  if (!settingsStillCurrent()) {
-    releaseReservation();
-    return { started: false, message: 'DSH 更新已取消：运行时设置已变化' };
-  }
+    if (checking) {
+      const plan = await resolveDshInstallPlan(target, queryNpmJson, current);
+      ensureCurrent();
+      if (plan.available) {
+        checkedDshUpdate = { plan, target, current, launcher: detected.launcher, generation, networkGeneration };
+      }
+      return { ok: true, target, current, available: plan.available, version: plan.version };
+    }
 
-  let detected;
-  try {
-    detected = await detectDshRuntime({ allowDshUpdate: true });
-  } catch (error) {
-    releaseReservation();
-    return { started: false, message: `DSH 检测失败：${error && error.message ? error.message : String(error)}` };
-  }
-  if (app.isQuitting) {
-    releaseReservation();
-    return { started: false, message: '应用正在退出' };
-  }
-  if (!settingsStillCurrent()) {
-    releaseReservation();
-    return { started: false, message: 'DSH 更新已取消：运行时设置已变化' };
-  }
-  const target = selectDshUpdateTarget({
-    mode: detected && detected.target,
-    preference: runtimePreference,
-    source: detected && detected.source,
-    npxUsable: !!(detected && detected.npx && detected.npx.found),
-    globalUsable: !!(detected && detected.global && detected.global.found)
-  });
-  if (!target) {
-    releaseReservation();
-    return {
-      started: false,
-      target: detected && detected.target ? detected.target : normalizeServerMode(userSettings.serverMode),
-      message: detected && detected.detail ? detected.detail : '未检测到可更新的 DSH 运行时'
+    // 启动后由更新进程持有互斥锁。期间重开设置页也能收到完成通知。
+    const { plan } = checked;
+    const send = (channel, payload) => {
+      if (hasLiveWebContents(settingsWindow)) settingsWindow.webContents.send(channel, payload);
     };
-  }
-
-  // In auto mode an external install/removal can change the target while the
-  // confirmation dialog is open. Never update a different runtime silently.
-  if (target !== confirmedTarget) {
-    releaseReservation();
-    return { started: false, message: '本地运行环境已变化，请重新确认更新目标。' };
-  }
-
-  let plan;
-  try {
-    plan = await resolveDshInstallPlan(target, queryNpmJson);
-  } catch (error) {
-    releaseReservation();
-    return { started: false, target, message: maskSensitiveText(error.message) };
-  }
-
-  // No await follows this check before the synchronous update function
-  // chooses/spawns its first child.  A successful settings write observed in
-  // any earlier continuation therefore cancels the old target in time.
-  if (!settingsStillCurrent() || app.isQuitting) {
-    releaseReservation();
-    return { started: false, message: app.isQuitting ? '应用正在退出' : 'DSH 更新已取消：运行时设置已变化' };
-  }
-
-  const win = settingsWindow;
-  let completed = false;
-  const done = (ok, msg, extra = {}) => {
-    if (completed) return;
-    completed = true;
-    releaseReservation();
-    if (hasLiveWebContents(win)) {
-      try { win.webContents.send('dsh-update-done', { ok, msg, target, ...extra }); } catch { /* ignore */ }
-    }
-  };
-  try {
+    const done = (ok, msg) => {
+      if (ok) pendingDshRestart = { target, version: plan.version };
+      send('dsh-update-done', { ok, msg, target, version: plan.version });
+    };
     const update = target === 'npx' ? updateNpxDsh : updateGlobalDsh;
-    const proc = update(
-      plan,
-      (chunk) => {
-        if (hasLiveWebContents(win)) {
-          try { win.webContents.send('dsh-update-log', chunk); } catch { /* ignore */ }
-        }
-      },
-      done,
-      reservation
-    );
-    if (!proc) return { started: false, message: 'DSH 更新进行中' };
-  } catch (err) {
-    done(false, err.message || String(err));
-    releaseReservation();
-    return { started: false, target, message: err.message || String(err) };
+    started = !!update(plan, chunk => send('dsh-update-log', chunk), done, reservation);
+    return { started, target };
+  } catch (error) {
+    return { ok: false, started: false, message: maskSensitiveText(error.message || String(error)) };
+  } finally {
+    if (!started) releaseDshOperationReservation(reservation);
   }
-  return { started: true, target };
+}
+
+ipcMain.handle('dsh:update:restart', (event) => {
+  requireAuthorizedFrame(event, 'settings');
+  if (!pendingDshRestart) return { ok: false, message: '没有等待重启的 DSH 更新。' };
+  if (app.isQuitting || quitCleanupPromise) return { ok: false, message: '应用正在退出。' };
+  const lock = getUpdateOperationLock('dsh');
+  if (!lock.ok) return lock;
+  app.relaunch();
+  app.isQuitting = true;
+  setImmediate(() => app.quit());
+  return { ok: true };
 });
 
 // 应用更新相关
@@ -3199,15 +3172,19 @@ ipcMain.handle('app-update:check', async (e) => {
   requireAuthorizedFrame(e, 'settings');
   return checkAppUpdateOperation();
 });
-ipcMain.handle('app-update:download', async (e) => {
+ipcMain.handle('app-update:download', async (e, version) => {
   requireAuthorizedFrame(e, 'settings');
   const capability = getUpdateCapability();
   if (!capability.updateSupported) return { ok: false, ...capability, message: capability.updateReason };
   const lock = getUpdateOperationLock('app-download');
   if (!lock.ok) return { ok: false, ...capability, ...lock };
+  if (lastUpdateStatus?.state !== 'available' || !version || lastUpdateStatus.version !== version) {
+    return { ok: false, message: '请先检查应用更新并确认可用版本。' };
+  }
   updating = true;
   try {
     appUpdateDownloaded = false;
+    sendUpdateEvent('update-status', { state: 'downloading', version });
     await autoUpdater.downloadUpdate();
     return { ok: true, ...capability };
   } catch (err) {
@@ -3469,6 +3446,7 @@ if (!gotLock) {
     // 因此开发模式/portable/未知 Linux 格式不会触碰 autoUpdater；失败会缓存
     // error 状态或通过 available 通知反馈，不再完全静默。
     setTimeout(async () => {
+      if (app.isQuitting || lastUpdateStatus || !getUpdateOperationLock('app-check').ok) return;
       try {
         const result = await checkAppUpdateOperation();
         sendUpdateErrorIfNeeded(result);

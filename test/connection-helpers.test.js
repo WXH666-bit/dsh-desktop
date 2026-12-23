@@ -34,6 +34,17 @@ test('HTTP status alone never establishes DSH readiness', () => {
   for (const status of [200, 302, 404, 500]) assert.equal(classifyResponse(status, 'other service'), 'unexpected');
 });
 
+test('DSH 0.3 sign-in requires the DSH pairing element and login card on a 401', () => {
+  const card = '<section id="auth-card" class="card"><form id="token-form"></form>';
+  const pairing = '<dsh-device-pairing></dsh-device-pairing>';
+  const login = '<title>Connect to this Host</title>' + card + pairing + '</section>';
+  assert.equal(classifyResponse(401, login), 'auth-required');
+  assert.equal(classifyResponse(401, card + pairing), 'auth-required');
+  assert.equal(classifyResponse(401, card + '<script>customElements.get("dsh-device-pairing")</script>'), 'unexpected');
+  assert.equal(classifyResponse(401, '<title>Connect to this Host</title>' + pairing), 'unexpected');
+  for (const code of [200, 403, 503]) assert.equal(classifyResponse(code, login), 'unexpected');
+});
+
 test('probes strip credentials; explicit exchange does not follow redirects', async () => {
   const requests = [];
   const server = http.createServer((req, res) => {

@@ -5,55 +5,49 @@
   <meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src 'self'; style-src 'self'; script-src 'self'; base-uri 'none'; form-action 'none'">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>DS Harness · 正在启动</title>
+  <link rel="stylesheet" href="surf.css">
   <link rel="stylesheet" href="loading.css">
   <script defer src="loading.js"></script>
 </head>
 <body>
   <main id="dshBoot">
-    <svg class="waves" viewBox="0 0 880 520" preserveAspectRatio="none" aria-hidden="true">
-      <defs>
-        <linearGradient id="ds-rays" x1=".21" y1="0" x2=".65" y2=".87">
-          <stop stop-color="var(--s-highlight)" stop-opacity=".01"/>
-          <stop offset=".35" stop-color="var(--s-highlight)" stop-opacity=".55"/>
-          <stop offset=".62" stop-color="var(--s-mist)" stop-opacity=".3"/>
-          <stop offset="1" stop-color="var(--s-low)" stop-opacity=".1"/>
-        </linearGradient>
-        <linearGradient id="ds-silver" x1=".44" y1="0" x2=".51" y2="1">
-          <stop stop-color="var(--s-highlight)" stop-opacity=".52"/>
-          <stop offset=".07" stop-color="var(--s-highlight)" stop-opacity=".13"/>
-          <stop offset=".37" stop-color="var(--s-low)" stop-opacity=".45"/>
-          <stop offset=".71" stop-color="var(--s-shadow)" stop-opacity=".2"/>
-          <stop offset="1" stop-color="var(--s-mist)" stop-opacity=".8"/>
-        </linearGradient>
-        <linearGradient id="ds-crest">
-          <stop stop-color="var(--s-highlight)" stop-opacity=".04"/>
-          <stop offset=".16" stop-color="var(--s-highlight)" stop-opacity=".75"/>
-          <stop offset=".63" stop-color="var(--s-highlight)" stop-opacity=".14"/>
-          <stop offset=".85" stop-color="var(--s-highlight)" stop-opacity=".94"/>
-          <stop offset="1" stop-color="var(--s-highlight)" stop-opacity=".12"/>
-        </linearGradient>
-      </defs>
-      <g class="swell">
-        <path fill="url(#ds-rays)" d="M-68 23C80 243 177 27 349 281S797 469 950 217V689H-72Z"/>
-        <path fill="none" stroke="url(#ds-crest)" stroke-width="1.5" d="M-68 23C80 243 177 27 349 281S797 469 950 217"/>
-        <path fill="url(#ds-silver)" opacity=".7" d="M-69 50C110 309 177 4 366 272S724 530 988 136V601H-69Z"/>
-        <path fill="none" stroke="url(#ds-crest)" stroke-width="1" d="M-69 50C110 309 177 4 366 272S724 530 988 136"/>
-      </g>
-      <g class="swell">
-        <path fill="url(#ds-silver)" d="M-80 368C171 215 196 530 435 449S753 426 994 178V643H-80Z"/>
-        <path fill="none" stroke="url(#ds-crest)" stroke-width="1.5" d="M-80 368C171 215 196 530 435 449S753 426 994 178"/>
-        <path fill="url(#ds-rays)" d="M-80 333C138 201 233 559 487 453S715 505 957 269V635H-80Z"/>
-        <path fill="none" stroke="url(#ds-crest)" stroke-width="3" d="M-80 333C138 201 233 559 487 453S715 505 957 269"/>
-        <path fill="url(#ds-silver)" d="M-87 325C176 193 249 511 478 515S806 339 982 441V631H-87Z"/>
-      </g>
-    </svg>
-    <div class="stage">
-      <div class="portrait">
-        <div class="globe" aria-hidden="true"></div>
-        <i class="drop" aria-hidden="true"></i>
-        <i class="drop" aria-hidden="true"></i>
-        <i class="drop" aria-hidden="true"></i>
-        <button type="button" id="whale" aria-label="和小鲸鱼娘打招呼">
+    <img class="sea" src="assets/sea.svg" alt="" draggable="false">
+    <div class="hs-center">
+      <div class="hs-island">
+        <svg class="hs-doodles" viewBox="0 0 480 340" aria-hidden="true">
+          <defs>
+            <g id="hs-bub">
+              <circle r="14" fill="var(--bubble)" stroke="var(--edge)" stroke-width="2.7"/>
+              <path d="M-12 1C-4 8 9 5 12-4Q14 11 0 12Q-10 11-12 1" fill="var(--base-bubble)"/>
+              <path d="M-9-3Q-7-8-3-8" stroke="#fff" stroke-width="4.4" stroke-linecap="round" fill="none"/>
+              <circle r="1.7" cx="6.4" cy="5.8" fill="#fff"/>
+            </g>
+            <g id="hs-star" fill="#ffc64b" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M-2-19Q0-24 2-19C6-5 6-6 17-2Q21 0 17 2C6 5 6 7 2 19Q0 24-2 19C-6 6-5 6-17 2Q-21 0-17-2C-6-5-6-7-2-19Z" stroke="var(--edge)" stroke-width="3.2"/>
+              <path d="M-11-1Q-6-2-3-9" stroke="#fff2bb" stroke-width="2.8"/>
+            </g>
+          </defs>
+          <g class="hs-specks">
+            <use href="#hs-bub" transform="translate(53 188) scale(.83)"/>
+            <use href="#hs-bub" transform="translate(38 160) scale(.38)"/>
+            <use href="#hs-bub" transform="translate(423 130) scale(1.08)"/>
+            <use href="#hs-bub" transform="translate(448 93) scale(.48)"/>
+          </g>
+          <g class="hs-pop">
+            <use href="#hs-star" transform="translate(93 92) rotate(-12) scale(.85)"/>
+            <use href="#hs-star" transform="translate(67 111) rotate(-12) scale(.4)"/>
+            <use href="#hs-star" transform="translate(362 266) rotate(12) scale(.7)"/>
+          </g>
+          <g transform="translate(357 36) rotate(10)" fill="none" stroke-linecap="round">
+            <path d="M0 17L6 0M14 24L31 11M22 36L36 34" stroke="var(--ray)" stroke-width="6.7"/>
+          </g>
+          <g fill="var(--ripple)">
+            <ellipse cx="235" cy="324" rx="73" ry="5.8"/>
+            <ellipse cx="331" cy="321.5" rx="11" ry="2.2"/>
+            <ellipse cx="146" cy="329" rx="7" ry="1.8"/>
+          </g>
+        </svg>
+        <button id="whale" class="hs-girl" type="button" aria-label="和鲸鱼娘打招呼">
           <svg viewBox="0 0 1214 1295" aria-hidden="true" class="mascot">
             <defs>
               <!-- 原图坐标。被裙边、头发遮住的部分留在活动层，旋转时关节仍然相连。 -->
@@ -109,44 +103,60 @@
           </svg>
         </button>
       </div>
-
-      <section class="state" aria-labelledby="brand">
-        <h1 id="brand">DS Harness</h1>
-        <ol class="steps" id="steps" aria-label="启动步骤">
-          <li class="active"><span class="dot"></span><span>检测服务</span></li>
-          <li hidden><span class="dot"></span><span>启动本地服务</span></li>
-          <li><span class="dot"></span><span>连接工作台</span></li>
+      <h1 aria-label="DS Harness">
+        <img src="assets/wordmark.svg" alt="DS Harness" class="hs-name" draggable="false">
+      </h1>
+      <section id="itinerary" class="hs-itinerary" aria-label="连接进度">
+        <div class="hs-water" aria-hidden="true"><div class="hs-lane"></div><div class="hs-channel"></div></div>
+        <ol id="steps" aria-label="启动步骤">
+          <li class="hs-now" aria-current="step"><span class="hs-node"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3.5 8L6.8 11.1L12.6 5.1"/></svg></span><span>检测服务</span></li>
+          <li><span class="hs-node"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3.5 8L6.8 11.1L12.6 5.1"/></svg></span><span>启动本地服务</span></li>
+          <li><span class="hs-node"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3.5 8L6.8 11.1L12.6 5.1"/></svg></span><span>连接工作台</span></li>
         </ol>
-        <div class="notice" id="notice" hidden>
-          <p id="message"></p>
-          <p id="hint" class="muted" hidden></p>
-          <div id="choices" hidden>
-            <button class="choice" data-choice="global" type="button">
-              <strong>安装到全局</strong><small>其他程序也能使用 dsh，可能需要管理员权限。更新会影响全局版本。</small>
-            </button>
-            <button class="choice" data-choice="npx" type="button">
-              <strong>下载到 npx 缓存</strong><small>首次下载需要联网。以后优先离线使用固定版本，不安装全局命令。</small>
-            </button>
-          </div>
-          <form id="authForm" hidden>
-            <label for="authUrl">DSH 认证地址</label>
-            <input id="authUrl" type="password" autocomplete="off" spellcheck="false" placeholder="粘贴 dsh web 输出的完整 URL" required>
-            <button id="authSubmit" type="submit" class="primary">认证并连接</button>
-            <p id="authError" role="alert"></p>
-          </form>
-          <div id="actions" hidden>
-            <button id="retry" type="button" class="primary">重试连接</button>
-            <button id="cfg" type="button">打开配置目录</button>
-          </div>
-        </div>
-        <details id="diagnostics" hidden>
-          <summary>启动详情</summary>
-          <p id="status"></p>
-          <pre id="detail"></pre>
-          <div id="timing" class="muted"><span id="elapsed"></span><span id="countdown"></span></div>
-        </details>
-        <span id="announcement" class="audible" role="status" aria-live="polite"></span>
+        <svg viewBox="0 0 80 66" aria-hidden="true" class="hs-guide">
+          <g class="hs-spray" fill="var(--aqua)">
+            <path d="M49.5 17C49.5 9 51 2 57 2C63 2 62 9 57 9Q53 9 49.5 17"/>
+            <path d="M47 16C44 8 35 11 35 6C35-1 47 1 47 16"/>
+            <circle cx="66" cy="10" r="2.7"/>
+          </g>
+          <g class="hs-calf" stroke-linejoin="round" stroke-linecap="round">
+            <path fill="#254079" stroke="var(--edge)" stroke-width="3.5" d="M22.6 39C23 29 33 21 47 21C62 21 73.5 31 73.5 45C73.5 57 63 63 46.5 62C23 61 15 48 14.5 34C6.4 32 3 26 3.5 20Q11 18 16 24Q19.5 16 29.5 18Q30 28 20 33Q19 36 22.6 39Z"/>
+            <path d="M22 46C31 51 39 44 51 45Q62 45 71 49C69 56 62 60 47 60Q29 60 22 46Z" fill="#fffdf3"/>
+            <ellipse cx="60.5" cy="37" rx="2.7" ry="3.1" fill="white"/>
+            <ellipse cx="54.8" cy="41.7" rx="4.4" ry="2.05" fill="#ffac9e"/>
+            <path d="M31.5 32.5Q35 28.5 41 28" stroke="#6e9adb" stroke-width="3.5" fill="none"/>
+          </g>
+        </svg>
       </section>
+      <div class="notice" id="notice" hidden>
+        <p id="message"></p>
+        <p id="hint" class="muted" hidden></p>
+        <div id="choices" hidden>
+          <button class="choice" data-choice="global" type="button">
+            <strong>安装到全局</strong><small>其他程序也能使用 dsh，可能需要管理员权限。更新会影响全局版本。</small>
+          </button>
+          <button class="choice" data-choice="npx" type="button">
+            <strong>下载到 npx 缓存</strong><small>首次下载需要联网。以后优先离线使用固定版本，不安装全局命令。</small>
+          </button>
+        </div>
+        <form id="authForm" hidden>
+          <label for="authUrl">DSH 认证地址</label>
+          <input id="authUrl" type="password" autocomplete="off" spellcheck="false" placeholder="粘贴 dsh web 输出的完整 URL" required>
+          <button id="authSubmit" type="submit" class="primary">认证并连接</button>
+          <p id="authError" role="alert"></p>
+        </form>
+        <div id="actions" hidden>
+          <button id="retry" type="button" class="primary">重试连接</button>
+          <button id="cfg" type="button">打开配置目录</button>
+        </div>
+      </div>
+      <details id="diagnostics" hidden>
+        <summary>启动详情</summary>
+        <p id="status"></p>
+        <pre id="detail"></pre>
+        <div id="timing" class="muted"><span id="elapsed"></span><span id="countdown"></span></div>
+      </details>
+      <span id="announcement" class="audible" role="status" aria-live="polite"></span>
     </div>
   </main>
 </body>

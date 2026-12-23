@@ -39,7 +39,13 @@ function createLaunchUrlCollector(target, onUrl) {
 }
 
 function classifyResponse(status, body) {
-  if (status === 401 && /dsh web authentication required/i.test(body)) return 'auth-required';
+  if (status === 401) {
+    // DSH 0.3 serves a sign-in page at the root. Match its markup, not
+    // translated text or a generic token form from an unrelated service.
+    const loginPage = /<section\b[^>]*\sid=["']auth-card["']/i.test(body)
+      && /<dsh-device-pairing[\s>]/i.test(body);
+    if (loginPage || /dsh web authentication required/i.test(body)) return 'auth-required';
+  }
   if (status >= 200 && status < 300 && /(?:<title[^>]*>[^<]*(?:DS Harness|DeepSeek|\bDSH\b)|data-ds-dark-theme)/i.test(body)) return 'ready';
   return 'unexpected';
 }

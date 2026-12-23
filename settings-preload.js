@@ -11,14 +11,16 @@ contextBridge.exposeInMainWorld('dshBridge', {
 
   // DSH 运行时检测与更新（返回 target/source；更新目标由主进程按实际形式选择）
   detectDsh: () => ipcRenderer.invoke('dsh:detect'),
-  startDshUpdate: (target) => ipcRenderer.invoke('dsh:update:start', target),
+  checkDshUpdate: (target) => ipcRenderer.invoke('dsh:update:check', target),
+  startDshUpdate: (target, version) => ipcRenderer.invoke('dsh:update:start', target, version),
+  restartAfterDshUpdate: () => ipcRenderer.invoke('dsh:update:restart'),
   onUpdateLog: (cb) => ipcRenderer.on('dsh-update-log', (_e, chunk) => cb(chunk)),
   onUpdateDone: (cb) => ipcRenderer.on('dsh-update-done', (_e, result) => cb(result)),
 
   // 应用更新
   setUpdateWindow: () => ipcRenderer.invoke('app-update:set-window'),
   checkAppUpdate: () => ipcRenderer.invoke('app-update:check'),
-  downloadAppUpdate: () => ipcRenderer.invoke('app-update:download'),
+  downloadAppUpdate: (version) => ipcRenderer.invoke('app-update:download', version),
   installAppUpdate: () => ipcRenderer.invoke('app-update:install'),
   getAppVersion: () => ipcRenderer.invoke('app:get-version'),
   onUpdateStatus: (cb) => ipcRenderer.on('update-status', (_e, status) => cb(status)),

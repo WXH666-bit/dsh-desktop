@@ -772,12 +772,17 @@ function buildNpxArgs(pinnedVersion, command = ['dsh', '--version'], { offline =
 // A bare install resolves '*' and can report ETARGET for prerelease-only
 // packages when latest requires a newer Node. Check the tag before installing
 // and use that exact release even if the tag moves during the operation.
-async function resolveDshInstallPlan(target, npmJson) {
+async function resolveDshInstallPlan(target, npmJson, currentVersion) {
   if (target !== 'global' && target !== 'npx') throw new Error('无效的 DSH 安装方式');
+  if (currentVersion !== undefined && !semver.valid(currentVersion)) {
+    throw new Error('无法确认已安装的 DSH 版本，请重新检测。');
+  }
   const release = await npmJson(['view', `${DSH_PACKAGE_NAME}@latest`, 'version', 'engines', '--json', '--prefer-online']);
   // npm prints only the version string when the package has no engines field.
   const version = typeof release === 'string' ? release : release?.version;
   if (!semver.valid(version) || !isStrictSemver(version)) throw new Error('npm 未返回有效的 DSH 版本');
+  // 镜像可能滞后。没有更新时无需检查新版本的引擎约束，也不生成安装命令。
+  if (currentVersion && semver.gte(currentVersion, version)) return { version, available: false };
   const range = release?.engines?.node;
   if (range) {
     if (typeof range !== 'string' || !semver.validRange(range)) throw new Error('DSH 声明的 Node.js 版本范围无效');
@@ -792,7 +797,7 @@ async function resolveDshInstallPlan(target, npmJson) {
   const args = target === 'global'
     ? ['install', '-g', spec]
     : ['--yes', '--prefer-online', '--package', spec, 'dsh', '--version'];
-  return { version, args };
+  return { version, args, available: true };
 }
 
 // Desktop-managed DSH instances render inside Electron. Keep the browser

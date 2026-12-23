@@ -16,7 +16,7 @@ let server;
 let win;
 const timer = setTimeout(() => app.exit(1), 30000);
 app.whenReady().then(async () => {
-  let mode = 'auth';
+  let mode = 'login-page';
   let exchanges = 0;
   server = http.createServer((req, res) => {
     if (req.url === '/?token=test-token') {
@@ -24,7 +24,11 @@ app.whenReady().then(async () => {
       res.writeHead(303, { location: '/', 'set-cookie': 'dsh-auth-test=signed; HttpOnly; SameSite=Strict; Path=/' });
       return res.end();
     }
-    if (mode === 'auth' && !req.headers.cookie?.includes('dsh-auth-test=signed')) {
+    if (mode !== 'legacy' && !req.headers.cookie?.includes('dsh-auth-test=signed')) {
+      if (mode === 'login-page') {
+        res.writeHead(401, { 'Content-Type': 'text/html; charset=utf-8' });
+        return res.end('<title>Connect to this Host</title><section id="auth-card"><dsh-device-pairing></dsh-device-pairing></section>');
+      }
       res.writeHead(401); return res.end('dsh web authentication required; reopen the URL printed by dsh web.');
     }
     res.setHeader('Content-Type', 'text/html');
@@ -43,6 +47,10 @@ app.whenReady().then(async () => {
   const show = (phase, text, extra) => win.webContents.send('conn-status', { phase, text, ...extra });
   const ui = script => win.webContents.executeJavaScript(script);
   await win.loadFile(loadingPage);
+  show('probe', '探测服务');
+  show('wait-ready', '等待服务响应', { startedAt: Date.now() - 6000, timeoutMs: 30000 });
+  const activeStep = 'document.querySelector(\'#steps [aria-current="step"]\').innerText';
+  assert.equal(await ui(activeStep), '启动本地服务');
   assert.equal(await ui(`(() => {
     const whale = document.getElementById('whale');
     whale.click();
@@ -51,9 +59,9 @@ app.whenReady().then(async () => {
       whale.getAnimations({ subtree: true }).some(animation => animation.animationName === 'dsh-hop')
     );
   })()`), true);
-  show('probe', '探测服务');
-  show('wait-ready', '等待服务响应', { startedAt: Date.now() - 6000, timeoutMs: 30000 });
-  assert.equal(await ui(`document.querySelector('#steps [aria-current="step"]').innerText`), '启动本地服务');
+  assert.equal(await ui(activeStep), '启动本地服务');
+  await new Promise(resolve => setTimeout(resolve, 1000));
+  assert.equal(await ui(activeStep), '启动本地服务');
   assert.equal(await ui('document.getElementById("diagnostics").hidden'), false);
   show('error', '运行时准备失败', { kind: 'error', detail: '<b>npm error</b>' });
   assert.equal(await ui('document.getElementById("dshBoot").dataset.mood'), 'puzzled');
@@ -83,9 +91,12 @@ app.whenReady().then(async () => {
   assert.equal((await probeServer(fetcher, target)).state, 'auth-required');
   await assert.rejects(exchangeAuthUrl(fetcher, `${target}?token=invalid`, target));
   assert.equal((await probeServer(fetcher, target)).state, 'auth-required');
+  mode = 'text-auth';
+  assert.equal((await probeServer(fetcher, target)).state, 'auth-required');
   mode = 'legacy';
   assert.equal((await probeServer(fetcher, target)).state, 'ready');
   console.log('PASS: Electron Strict/HttpOnly cookie exchange, file-to-http navigation, cookie reuse, expiry and legacy DSH');
+  await require('./settings-electron.cjs')(root, isolated);
   win.destroy();
   server.close(() => { clearTimeout(timer); app.exit(0); });
 }).catch((error) => { console.error(error); clearTimeout(timer); if (win) win.destroy(); server?.close(); app.exit(1); });
