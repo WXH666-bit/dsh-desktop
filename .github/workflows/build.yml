@@ -52,7 +52,8 @@ jobs:
         include:
           - os: windows-latest
             platform: win
-          - os: macos-latest
+          # The hosted arm64 pool can time out in the queue. dist:mac targets both architectures.
+          - os: macos-26-intel
             platform: mac
           - os: ubuntu-24.04
             platform: linux
